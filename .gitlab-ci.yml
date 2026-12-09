@@ -1,0 +1,253 @@
+stages:
+  - quality-gate
+  - build
+  - test
+  - publish
+
+variables:
+  GIT_SUBMODULE_STRATEGY: "none"
+  HARBOR_SITE: "10.16.1.152:5000"
+  AICC_BASE_URL: "http://10.16.1.201:8000/ai_cc/Nightly"
+  DTK_VERSION: "26.10"
+  PY_VERSION: &python_version "3.12"
+  TORCH_211: &torch_211 "2.11.0"
+  TORCH_213: &torch_213 "2.13.0"
+
+.wheel-build:
+  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_VERSION}-rockylinux8.6-py${PY_VERSION}"
+  timeout: 3h
+  script: &build_wheel
+    - curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
+    - bash /tmp/hcu_llvm_installer.sh
+    - bash ci_script/build_wheel_and_manylinux.sh
+
+quality-gate:
+  stage: quality-gate
+  allow_failure: true
+  variables:
+    GIT_DEPTH: "0"
+    GIT_STRATEGY: "clone"
+    GIT_CLEAN_FLAGS: "-ffdx"
+  rules:
+    - if: &merge_request_condition '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == $CI_DEFAULT_BRANCH'
+  tags:
+    - nmz
+  script:
+    - &pip_trusted_host PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
+    - &export_pip_trusted_host export PIP_TRUSTED_HOST
+    - &dtk_pip_index export DTK_PIP_INDEX_URL="${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
+    - >-
+      python -m pip install "hygon_quality_gate[scanners]"
+      -i "${DTK_PIP_INDEX_URL}"
+      --trusted-host "${PIP_TRUSTED_HOST}"
+    - python -m hygon_pr_gate.install_tools
+    - echo "===== Git status before cleanup ====="
+    - git status --short --untracked-files=all
+    - git diff --stat
+    - git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+    - git reset --hard "${CI_COMMIT_SHA}"
+    - git clean -ffdx
+    - |
+      if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+        echo "ERROR: Git workspace is still dirty after cleanup"
+        git status --short --untracked-files=all
+        exit 1
+      fi
+    - quality-pr-scan --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "${CI_COMMIT_SHA}"
+
+.build-msa-wheel:
+  extends: .wheel-build
+  stage: build
+  variables:
+    GIT_DEPTH: "0"
+    RUNNER_TAG: nmz
+    PY_VERSION: *python_version
+  tags:
+    - ${RUNNER_TAG}
+  rules:
+    - if: *merge_request_condition
+  before_script:
+    - *pip_trusted_host
+    - *export_pip_trusted_host
+    - *dtk_pip_index
+    - &pip_constraint PIP_CONSTRAINT="$(mktemp)"
+    - &export_pip_constraint export PIP_CONSTRAINT
+    - &python_command export PYTHON=python
+    - >-
+      python -m pip install "torch==${TORCH_VERSION}" triton
+      -i "${DTK_PIP_INDEX_URL}"
+      --trusted-host "${PIP_TRUSTED_HOST}"
+    # Configure non-interactive Git authentication without changing remote URL.
+    - &git_askpass |
+      cat > /tmp/git-askpass.sh << 'SCRIPT'
+      #!/bin/sh
+      case "$1" in
+        *Username*) echo "gitlab-ci-token" ;;
+        *Password*) echo "$GIT_TOKEN" ;;
+      esac
+      SCRIPT
+    - chmod 700 /tmp/git-askpass.sh
+    - export GIT_ASKPASS=/tmp/git-askpass.sh
+    - export GIT_TERMINAL_PROMPT=0
+    - export GIT_TOKEN="${CI_JOB_TOKEN}"
+    # Test the prospective merge result against target branch.
+    - git config user.email "ci@local"
+    - git config user.name "CI"
+    - |
+      git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+      merge_target="$(git rev-parse FETCH_HEAD)"
+      git merge "${merge_target}" --no-edit
+      mkdir -p dist
+      git rev-parse "${merge_target}" > dist/ci-target-sha
+  script:
+    - *build_wheel
+  artifacts:
+    name: "msa-das-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}"
+    when: always
+    paths:
+      - dist/msa-*manylinux*.whl
+      - dist/ci-target-sha
+    expire_in: 7 days
+
+build:msa-wheel:torch2.11:
+  extends: .build-msa-wheel
+  variables:
+    TORCH_VERSION: *torch_211
+
+build:msa-wheel:torch2.13:
+  extends: .build-msa-wheel
+  variables:
+    TORCH_VERSION: *torch_213
+
+.test-msa:
+  stage: test
+  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_VERSION}-rockylinux8.6-py${PY_VERSION}"
+  timeout: 6h
+  variables:
+    GIT_DEPTH: "0"
+  tags:
+    - ${RUNNER_TAG}
+  rules:
+    - if: *merge_request_condition
+  before_script:
+    - *git_askpass
+    - chmod 700 /tmp/git-askpass.sh
+    - export GIT_ASKPASS=/tmp/git-askpass.sh
+    - export GIT_TERMINAL_PROMPT=0
+    - export GIT_TOKEN="${CI_JOB_TOKEN}"
+    # Merge exactly the commit the wheel was built against.
+    - git config user.email "ci@local"
+    - git config user.name "CI"
+    - |
+      merge_target="$(cat dist/ci-target-sha)"
+      git fetch origin "${merge_target}"
+      git merge "${merge_target}" --no-edit
+    - *pip_trusted_host
+    - *export_pip_trusted_host
+    - *dtk_pip_index
+    - *pip_constraint
+    - *export_pip_constraint
+    - *python_command
+    - >-
+      python -m pip install "torch==${TORCH_VERSION}" triton
+      -i "${DTK_PIP_INDEX_URL}"
+      --trusted-host "${PIP_TRUSTED_HOST}"
+    # AICC toolchain: tests may JIT-compile kernels, install it like the build job.
+    - >-
+      curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused
+      "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
+    - bash /tmp/hcu_llvm_installer.sh
+    - if [ -f /opt/dtk/env.sh ]; then source /opt/dtk/env.sh; fi
+    - python -m pip install rich numpy
+  script:
+    - python -m pip install --force-reinstall --no-deps dist/msa-*manylinux*.whl
+    - MSA128_CORRECTNESS_ONLY=1 python tests/msa_test/run_msa_ci.py
+  artifacts:
+    when: always
+    paths:
+      - tests/msa_test/results/
+    reports:
+      junit: tests/msa_test/results/msa_ci.xml
+
+test:msa-nmz:torch2.11:
+  extends: .test-msa
+  variables:
+    RUNNER_TAG: nmz
+    TORCH_VERSION: *torch_211
+  needs:
+    - build:msa-wheel:torch2.11
+
+test:msa-nmz:torch2.13:
+  extends: .test-msa
+  variables:
+    RUNNER_TAG: nmz
+    TORCH_VERSION: *torch_213
+  needs:
+    - build:msa-wheel:torch2.13
+
+test:msa-bw:torch2.11:
+  extends: .test-msa
+  variables:
+    RUNNER_TAG: bw
+    TORCH_VERSION: *torch_211
+  needs:
+    - build:msa-wheel:torch2.11
+
+test:msa-bw:torch2.13:
+  extends: .test-msa
+  variables:
+    RUNNER_TAG: bw
+    TORCH_VERSION: *torch_213
+  needs:
+    - build:msa-wheel:torch2.13
+
+# Publish wheels for the configured Python, DTK, and Torch versions.
+publish:
+  extends: .wheel-build
+  stage: publish
+  tags:
+    - nmz
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH'
+  parallel:
+    matrix:
+      # Default combination: DTK 26.10 + Python 3.12, Torch 2.11 / 2.13.
+      - DTK_VERSION: "26.10"
+        PY_VERSION: *python_version
+        TORCH_VERSION: [*torch_211, *torch_213]
+      # Legacy combination: DTK 26.04 + Python 3.10, Torch 2.11 only.
+      - DTK_VERSION: "26.04"
+        PY_VERSION: "3.10"
+        TORCH_VERSION: *torch_211
+  before_script:
+    - *pip_trusted_host
+    - *export_pip_trusted_host
+    - *dtk_pip_index
+    - *pip_constraint
+    - *export_pip_constraint
+    - *python_command
+    - >-
+      python -m pip install "torch==${TORCH_VERSION}"
+      -i "${DTK_PIP_INDEX_URL}"
+      --trusted-host "${PIP_TRUSTED_HOST}"
+    - *git_askpass
+    - chmod 700 /tmp/git-askpass.sh
+    - export GIT_ASKPASS=/tmp/git-askpass.sh
+    - export GIT_TERMINAL_PROMPT=0
+    - export GIT_TOKEN="${CI_JOB_TOKEN}"
+  script:
+    - *build_wheel
+    - python -m pip install ciupload -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
+    - COMMIT_ID="$(git rev-parse --short=6 HEAD)"
+    - >-
+      CIUpload REPAIR --dtk_version "${DTK_VERSION//./}" --torch_version "${TORCH_VERSION}"
+      --git_commit ${COMMIT_ID} --outputdir output -f dist/msa-*manylinux*.whl
+    - test -f output/*.whl
+    - >-
+      CIUpload NIGHTLY --devpi_url "${PYPI_URL}" --password "${devpi_nightly_password}"
+      --dtk_version "${DTK_VERSION//./}" -f output/*.whl --record
+  artifacts:
+    name: "msa-das-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}"
+    paths:
+      - output/*.whl
+    expire_in: 30 days
