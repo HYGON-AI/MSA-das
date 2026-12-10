@@ -159,10 +159,13 @@ void compress(const Tensor& raw, const Tensor& u, const Tensor& tasks,
     auto r = reinterpret_cast<const uint16_t*>(raw.data_ptr());
     auto weights = reinterpret_cast<const uint16_t*>(u.data_ptr());
     auto cache = reinterpret_cast<uint8_t*>(k.data_ptr());
-    if (k4) compress_kernel<true><<<tasks.size(0),256,0,stream>>>(r,weights,tasks.data_ptr<int64_t>(),
-        raw.size(0),k.size(0)*8,cache,sf.data_ptr(),split);
-    else compress_kernel<false><<<tasks.size(0),256,0,stream>>>(r,weights,tasks.data_ptr<int64_t>(),
-        raw.size(0),k.size(0)*8,cache,sf.data_ptr(),false);
+    if (k4) {
+        compress_kernel<true><<<tasks.size(0),256,0,stream>>>(r,weights,tasks.data_ptr<int64_t>(),
+            raw.size(0),k.size(0)*8,cache,sf.data_ptr(),split);
+    } else {
+        compress_kernel<false><<<tasks.size(0),256,0,stream>>>(r,weights,tasks.data_ptr<int64_t>(),
+            raw.size(0),k.size(0)*8,cache,sf.data_ptr(),false);
+    }
     launch_check();
 }
 void expand(const Tensor& k, const Tensor& sf, const Tensor& tasks, Tensor out, bool split) {
