@@ -241,4 +241,3 @@ TORCH_LIBRARY_IMPL(msa2,CUDA,m) {
     m.impl("stage1_decode", TORCH_FN(run));
 }
 }  // namespace msa2_decode
-

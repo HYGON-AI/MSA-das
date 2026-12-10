@@ -23,13 +23,12 @@ def fixture(k4=False, natural=False, blocks=17):
     q = torch.randn(end, 16, 128).to(F8)
     pages = (blocks + 8) // 8
     table = torch.arange(pages-1, -1, -1, dtype=torch.int32)[None].cuda()
-    dev = dict(device="cuda")
-    ring = torch.zeros(1, 32, 128, dtype=torch.bfloat16, **dev)
+    ring = torch.zeros(1, 32, 128, dtype=torch.bfloat16).cuda()
     codes = torch.zeros(pages, 32, 64 if k4 else 128,
-                        dtype=torch.uint8 if k4 else F8, **dev)
+                        dtype=torch.uint8 if k4 else F8).cuda()
     shape = (pages,32,8) if natural else (pages,2,32,4)
     scales = torch.zeros(shape if k4 else (pages,32),
-                         dtype=torch.uint8 if k4 else torch.float32, **dev)
+                         dtype=torch.uint8 if k4 else torch.float32).cuda()
     return key, u, q, table, ring, codes, scales
 
 
@@ -78,4 +77,3 @@ def reference(data, k4):
         k = k.float()
     return (((q[-1].float() @ k.T).amax(0)*scale).view(-1,4).amax(-1)
             * (math.log2(math.e)/math.sqrt(128)))
-

@@ -12,4 +12,3 @@ os.environ.setdefault("PYTORCH_ROCM_ARCH", "gfx946")
 load(name="msa2_s1d", sources=[str(Path(__file__).with_name("stage1_decode.cu"))],
      build_directory=str(out), extra_cuda_cflags=["-O2"], verbose=True, is_python_module=False)
 print(out / "msa2_s1d.so")
-

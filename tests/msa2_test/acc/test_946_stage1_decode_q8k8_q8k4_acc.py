@@ -18,6 +18,5 @@ def test_cache_bytes_and_score(k4,natural):
     out,lengths = invoke(op,data,end-3,end)
     exp = reference(data,k4)
     torch.testing.assert_close(out[-1,:len(exp)].cpu(),exp,rtol=2e-5,atol=3e-5)
-    assert torch.all(out[-1,len(exp):] == (-1e30 if k4 else -torch.inf))
+    assert torch.all(out[-1,len(exp):].cpu() == (-1e30 if k4 else -torch.inf))
     assert lengths.tolist()==[17,17,18]
-
