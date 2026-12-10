@@ -3,6 +3,8 @@
 #include <c10/hip/HIPGuard.h>
 #include <torch/library.h>
 #include "../common/center_codec.cuh"
+#include "../common/score_fragment.cuh"
+#include "score_mls.cuh"
 #include <limits.h>
 #include <cmath>
 #include <string>
@@ -120,6 +122,79 @@ __global__ void score_kernel(const uint8_t* q, const uint8_t* cache, const float
 #endif
 }
 
+// Four independent waves each keep a full physical page in registers across
+// Rows queries. Adjacent workgroups cover the same pages for another query tile.
+// A physical page may be sparse or shared; only the single-request path launches
+// this specialization, and each row still observes its own position and request.
+template<int Rows>
+__global__ void score_pages(const uint8_t* q, const uint8_t* cache, const float* scales,
+        const int* table, const int* request, const int* position, int rows,
+        int64_t cols, int64_t pages, int stride, int init, int recent, float alpha,
+        const float* qscale, float* output, int* lengths, int stripe) {
+#if defined(__gfx946__)
+    int row0 = (blockIdx.y * stripe + blockIdx.x % stripe) * Rows;
+    int logical_page = (blockIdx.x / stripe) * 4 + threadIdx.x / 64;
+    if (row0 >= rows || logical_page > (stride-1)/8) return;
+    int first = logical_page*8;
+    int lane = threadIdx.x % 64;
+    int center = lane % 16;
+    int physical = logical_page < cols ? table[logical_page] : -1;
+    bool mapped = physical >= 0 && physical < pages;
+    fragment::Word key[2][4];
+    float scale[2];
+    int visible[Rows], end[Rows];
+    int max_end = 0;
+    const int count = min(Rows, rows-row0);
+    #pragma unroll
+    for (int r=0; r<Rows; ++r) {
+        int pos = r<count ? position[row0+r] : -1;
+        visible[r] = pos < 0 ? 0 : pos/16+1;
+        end[r] = r<count && request[row0+r]==0 ? visible[r]-max(1,recent) : 0;
+        max_end = max(max_end,end[r]);
+        if (r<count && !logical_page && !lane) lengths[row0+r] = visible[r];
+    }
+    bool has_centers = mapped && first<max_end && first+7>=init;
+    const float mask = scales ? -INFINITY : -1e30f;
+    if (!has_centers) {
+        #pragma unroll
+        for (int r=0; r<Rows; ++r)
+            if (r<count && lane<8 && first+lane<stride)
+                output[int64_t(row0+r)*stride+first+lane] = mask;
+        return;
+    }
+    #pragma unroll
+    for (int half=0; half<2; ++half) {
+        int64_t physical_center = int64_t(physical)*32+half*16+center;
+        scale[half] = scales ? scales[physical_center] : 1.f;
+        #pragma unroll
+        for (int k=0; k<4; ++k)
+            key[half][k] = fragment::load(cache+physical_center*128+k*32+(lane/16)*8);
+    }
+    const float qf = qscale ? *qscale : 1.f;
+    #pragma unroll 1
+    for (int r=0; r<count; ++r) {
+        int row = row0+r;
+        fragment::Acc accum[2] = {};
+        if (first<end[r]) {
+            #pragma unroll
+            for (int k=0; k<4; ++k) {
+                auto a = fragment::load(q+(int64_t(row)*16+center)*128+k*32+(lane/16)*8);
+                #pragma unroll
+                for (int half=0; half<2; ++half)
+                    accum[half] = fragment::dot(key[half][k],a,accum[half]);
+            }
+        }
+        #pragma unroll
+        for (int half=0; half<2; ++half) {
+            float z = fragment::block_max(accum[half],scale[half]);
+            int b = first+half*4+center/4;
+            if (lane<16 && !(center%4) && b<stride)
+                output[int64_t(row)*stride+b] = b>=init && b<end[r] ? (z*alpha)*qf : mask;
+        }
+    }
+#endif
+}
+
 static void check_tensor(const Tensor& t, const Tensor& anchor, at::ScalarType dtype) {
     TORCH_CHECK(t.is_cuda() && t.device() == anchor.device() && t.scalar_type() == dtype &&
                 t.is_contiguous(), "expected contiguous ", dtype, " on ", anchor.device());
@@ -195,6 +270,33 @@ Pair score(const Tensor& q,const Tensor& k,const std::optional<Tensor>& sf,
     auto lengths=at::empty_like(req);
     for (int64_t first=0; first<q.size(0); first+=65535) {
         int n=std::min<int64_t>(65535,q.size(0)-first);
+        if (pages.size(0)==1 && n>=16 && stride>=32 && stride<=INT_MAX-128 &&
+            ((uintptr_t(q.data_ptr())|uintptr_t(k.data_ptr()))&15)==0) {
+            int groups=(n+15)/16, stripe=std::min(groups,8);
+            dim3 grid(((stride+127)/128)*stripe,(groups+stripe-1)/stripe);
+            score_mls<<<grid,512,0,stream>>>(
+                (const uint8_t*)q.data_ptr()+first*2048,(const uint8_t*)k.data_ptr(),
+                sf ? sf->data_ptr<float>() : nullptr,pages.data_ptr<int>(),req.data_ptr<int>()+first,
+                pos.data_ptr<int>()+first,n,pages.size(1),k.size(0),stride,init,recent,
+                alpha,qs ? qs->data_ptr<float>() : nullptr,out.data_ptr<float>()+first*stride,
+                lengths.data_ptr<int>()+first,stripe);
+            launch_check();
+            continue;
+        }
+        if (pages.size(0)==1 && n>=4) {
+            constexpr int rows_per_wave=8;
+            int groups=(n+rows_per_wave-1)/rows_per_wave;
+            int stripe=std::min(groups,8);
+            dim3 grid(((stride+31)/32)*stripe,(groups+stripe-1)/stripe);
+            score_pages<rows_per_wave><<<grid,256,0,stream>>>(
+                (const uint8_t*)q.data_ptr()+first*2048,(const uint8_t*)k.data_ptr(),
+                sf ? sf->data_ptr<float>() : nullptr,pages.data_ptr<int>(),req.data_ptr<int>()+first,
+                pos.data_ptr<int>()+first,n,pages.size(1),k.size(0),stride,init,recent,
+                alpha,qs ? qs->data_ptr<float>() : nullptr,out.data_ptr<float>()+first*stride,
+                lengths.data_ptr<int>()+first,stripe);
+            launch_check();
+            continue;
+        }
         score_kernel<<<dim3((stride+15)/16,n),256,0,stream>>>(
             (const uint8_t*)q.data_ptr()+first*2048,(const uint8_t*)k.data_ptr(),
             sf ? sf->data_ptr<float>() : nullptr,pages.data_ptr<int>(),req.data_ptr<int>()+first,

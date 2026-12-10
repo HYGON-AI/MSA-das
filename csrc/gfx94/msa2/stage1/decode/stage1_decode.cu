@@ -2,6 +2,8 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "../common/center_codec.cuh"
+#include "../common/score_fragment.cuh"
+#include "expand_table.cuh"
 #include <torch/library.h>
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -43,11 +45,16 @@ __device__ int page_of(const Params& p, int b, int block) {
 }
 
 // One wave owns four pooled tokens, with two adjacent dimensions per lane.
-template<bool K4>
+template<bool K4, bool OneToken=false>
 __global__ void compress(Params p) {
     int row = blockIdx.x, b = request_for(p,row);
     int prefix = p.seq[b] - (p.cu[b+1] - p.cu[b]);
     int pos = prefix + row - p.cu[b];
+    if constexpr (OneToken) {
+        // The other 15 tokens consumed by this CTA occupy distinct ring slots.
+        // The new token is read from key, including when it closes a block.
+        if (threadIdx.x<128) p.ring[(pos%32)*128+threadIdx.x] = p.key[threadIdx.x];
+    }
     if ((pos & 15) != 15) return;
     int page = page_of(p,b,pos/16);
     if (page < 0 || page >= p.page_count) return;
@@ -98,9 +105,6 @@ __global__ void retain_tail(Params p) {
     p.ring[(int64_t(b)*32+(token%32))*128+d] = p.key[int64_t(row)*128+d];
 }
 
-using Word2 = int __attribute__((ext_vector_type(2)));
-using Acc = float __attribute__((ext_vector_type(4)));
-
 template<bool K4>
 __global__ void score(Params p) {
 #if defined(__gfx946__)
@@ -117,47 +121,34 @@ __global__ void score(Params p) {
     int page = valid ? page_of(p,b,src_block) : -1;
     valid &= page>=0 && page<p.page_count;
     int center = (src_block%8)*4+lane%4;
-    Acc acc = {};
+    fragment::Acc acc = {};
     if (first+3>=p.init && first<end) {
         for (int k=0;k<128;k+=32) {
             int d = k+(lane/16)*8;
-            Word2 qv,kv = {};
-            __builtin_memcpy(&qv,p.q+(int64_t(row)*16+lane%16)*128+d,8);
+            auto qv=fragment::load(p.q+(int64_t(row)*16+lane%16)*128+d);
+            fragment::Word kv = {};
             if (valid) {
                 const uint8_t* src = p.cache+int64_t(page)*p.code_pitch+center*(K4?64:128);
                 if constexpr (K4) {
                     uint8_t sc = static_cast<uint8_t*>(p.scale)[int64_t(page)*p.scale_pitch+
                         sf_index(center,d/16,p.split_layout)];
-                    uint8_t bytes[8];
-                    for(int i=0;i<8;i+=2) {
-                        int pair = src[(d+i)/2];
-                        bytes[i] = expand4(pair&15,sc);
-                        bytes[i+1] = expand4(pair>>4,sc);
-                    }
-                    __builtin_memcpy(&kv,bytes,8);
-                } else __builtin_memcpy(&kv,src+d,8);
+                    uint32_t pairs;
+                    __builtin_memcpy(&pairs,src+d/2,sizeof(pairs));
+                    kv=expand_eight(pairs,sc);
+                } else kv = fragment::load(src+d);
             }
-            asm("v_mmac_f32_16x16x32_fp8_fp8 %0, %1, %2, %0"
-                : "+v"(acc) : "v"(qv), "v"(kv));
+            acc=fragment::dot(kv,qv,acc);
         }
     }
-    for(int j=0;j<4;++j) {
-        int block = first+j;
-        float z = acc[j];
-        for(int n=8;n;n>>=1) z=fmaxf(z,__shfl_xor(z,n,16));
-        int output_page = block>=p.init && block<end && block<p.stride ? page_of(p,b,block) : -1;
-        bool live = output_page>=0 && output_page<p.page_count;
-        if constexpr (!K4) {
-            if(live) z *= static_cast<float*>(p.scale)[int64_t(output_page)*p.scale_pitch+
-                (block%8)*4+lane/16];
-        }
-        z=fmaxf(z,__shfl_xor(z,16,64));
-        z=fmaxf(z,__shfl_xor(z,32,64));
-        if (!lane && block<p.stride) {
-            z *= p.alpha;
-            if(p.q_scale) z *= *p.q_scale;
-            p.scores[int64_t(row)*p.stride+block] = live ? z : (K4 ? -1.e30f : -INFINITY);
-        }
+    float scale = 1.f;
+    if constexpr (!K4) {
+        if(valid) scale = static_cast<float*>(p.scale)[int64_t(page)*p.scale_pitch+center];
+    }
+    float z=fragment::block_max(acc,scale);
+    if (lane<16 && !(lane%4) && src_block<p.stride) {
+        z *= p.alpha;
+        if (p.q_scale) z *= *p.q_scale;
+        p.scores[int64_t(row)*p.stride+src_block] = valid ? z : (K4 ? -1.e30f : -INFINITY);
     }
 #endif
 }
@@ -215,15 +206,22 @@ std::tuple<Tensor,Tensor> run(const Tensor& q, const Tensor& key,const Tensor& u
         cache.stride(0),scales.stride(0),float(sm_scale)*1.4426950408889634f,
         q_scale ? q_scale->data_ptr<float>() : nullptr,split};
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    if(k4) {
+    bool single = rows==1 && batch==1;
+    if(single && k4) {
+        compress<true,true><<<1,256,0,stream>>>(p);
+    } else if(single) {
+        compress<false,true><<<1,256,0,stream>>>(p);
+    } else if(k4) {
         compress<true><<<rows,256,0,stream>>>(p);
     } else {
         compress<false><<<rows,256,0,stream>>>(p);
     }
     auto check_launch=[](){auto e=hipGetLastError(); TORCH_CHECK(e==hipSuccess,hipGetErrorString(e));};
     check_launch();
-    retain_tail<<<rows,128,0,stream>>>(p);
-    check_launch();
+    if(!single) {
+        retain_tail<<<rows,128,0,stream>>>(p);
+        check_launch();
+    }
     dim3 grid((stride+15)/16,rows);
     if(k4) {
         score<true><<<grid,256,0,stream>>>(p);

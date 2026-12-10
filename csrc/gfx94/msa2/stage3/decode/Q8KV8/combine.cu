@@ -12,48 +12,47 @@
 namespace msa2::stage3::decode {
 constexpr int Heads = 128;
 constexpr int ValueDim = 192;
-constexpr int Group = 16;
-constexpr int Threads = 256;
 
-// Sixteen lanes share the log-normalizers of one head. Each lane owns
-// twelve columns in three groups of four for contiguous wave accesses.
-template<int Splits>
+// A small decode uses one wave per head across 64 workgroups per row.
+// Once rows already fill the device, four heads share each wave.
+template<int Splits, int Group>
 __global__ void combine_kernel(const float* partial, const float* lse,
                                at::BFloat16* output, float* final_lse) {
     int lane = threadIdx.x % Group;
-    int head = blockIdx.y * (Threads / Group) + threadIdx.x / Group;
+    constexpr int ValuesPerPanel = 64 / Group;
+    int head = blockIdx.y * (blockDim.x / Group) + threadIdx.x / Group;
     int64_t row = blockIdx.x;
     int64_t base = row * Splits * Heads + head;
-    float local = lane < Splits ? lse[base + lane * Heads] : -INFINITY;
+    float local = lse[base + (lane % Splits) * Heads];
     float maximum = local;
-    for (int delta = Group / 2; delta; delta /= 2)
-        maximum = fmaxf(maximum, __shfl_xor(maximum, delta, Group));
+    for (int delta = Splits / 2; delta; delta /= 2)
+        maximum = fmaxf(maximum, __shfl_xor(maximum, delta, Splits));
     float weight = local == -INFINITY ? 0.0f : expf(local - maximum);
     float sum = weight;
-    for (int delta = Group / 2; delta; delta /= 2)
-        sum += __shfl_xor(sum, delta, Group);
+    for (int delta = Splits / 2; delta; delta /= 2)
+        sum += __shfl_xor(sum, delta, Splits);
     if (lane == 0)
         final_lse[row * Heads + head] = sum > 0 ? maximum + logf(sum) : -INFINITY;
-    float values[3][4] = {};
+    float values[3][ValuesPerPanel] = {};
     weight = sum > 0 ? weight / sum : 0;
     #pragma unroll
     for (int split = 0; split < Splits; ++split) {
-        float w = __shfl(weight, split, Group);
+        float w = __shfl(weight, split, Splits);
         if (w == 0) continue;
         const float* source = partial + (base + split * Heads) * ValueDim;
         #pragma unroll
         for (int panel = 0; panel < 3; ++panel) {
             #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                values[panel][i] = fmaf(w, source[panel * 64 + lane * 4 + i], values[panel][i]);
+            for (int i = 0; i < ValuesPerPanel; ++i)
+                values[panel][i] = fmaf(w, source[panel * 64 + lane * ValuesPerPanel + i], values[panel][i]);
         }
     }
     at::BFloat16* dest = output + (row * Heads + head) * ValueDim;
     #pragma unroll
     for (int panel = 0; panel < 3; ++panel) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            dest[panel * 64 + lane * 4 + i] = at::BFloat16(values[panel][i]);
+        for (int i = 0; i < ValuesPerPanel; ++i)
+            dest[panel * 64 + lane * ValuesPerPanel + i] = at::BFloat16(values[panel][i]);
     }
 }
 
@@ -75,10 +74,16 @@ std::tuple<at::Tensor, at::Tensor> combine(const at::Tensor& partial, const at::
     auto output = at::empty({rows, Heads, ValueDim}, partial.options().dtype(at::kBFloat16));
     auto final_lse = at::empty({rows, Heads}, lse.options());
     if (rows != 0) {
-        dim3 grid(rows, Heads / (Threads / Group));
+        const bool wave_per_head = rows * 8 < properties.multiProcessorCount;
         auto stream = c10::cuda::getCurrentCUDAStream();
-        #define LAUNCH(S) hipLaunchKernelGGL(combine_kernel<S>, grid, dim3(Threads), 0, stream.stream(), \
-            partial.data_ptr<float>(), lse.data_ptr<float>(), output.data_ptr<at::BFloat16>(), final_lse.data_ptr<float>())
+        #define LAUNCH(S) do { \
+            if (wave_per_head) \
+                combine_kernel<S,64><<<dim3(rows,64),128,0,stream.stream()>>>( \
+                    partial.data_ptr<float>(), lse.data_ptr<float>(), output.data_ptr<at::BFloat16>(), final_lse.data_ptr<float>()); \
+            else \
+                combine_kernel<S,16><<<dim3(rows,8),256,0,stream.stream()>>>( \
+                    partial.data_ptr<float>(), lse.data_ptr<float>(), output.data_ptr<at::BFloat16>(), final_lse.data_ptr<float>()); \
+        } while (false)
         switch (splits) {
             case 2: LAUNCH(2); break;
             case 4: LAUNCH(4); break;
