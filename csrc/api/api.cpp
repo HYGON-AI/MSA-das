@@ -3,6 +3,9 @@
 #include "sparse_fwd.h"
 #include "sparse_decode.h"
 #include "msa128.h"
+#include "gfx93/msa2/stage1/msa2_stage1.h"
+#include "gfx93/msa2/stage2/msa2_stage2.h"
+#include "gfx93/msa2/stage3/msa2_stage3.h"
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "MSA 128/128";
     m.def(
@@ -69,6 +72,63 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("is_verify") = false
     );
     m.def("msa128_stage1_fp8_profile", &msa128_stage1_fp8_profile, pybind11::arg("reset") = true);
+    m.def(
+        "msa2_stage1_compress_fp8",
+        &msa2_stage1_compress_fp8,
+        "Pool and quantize new index K into the Q8K8 cache; return the next raw K tail.",
+        pybind11::arg("index_k"), pybind11::arg("compress_query"),
+        pybind11::arg("cu_seqlens_k"), pybind11::arg("past_lens"),
+        pybind11::arg("page_table"), pybind11::arg("raw_tail"),
+        pybind11::arg("k_cache"), pybind11::arg("k_scale"),
+        pybind11::arg("max_new_tokens") = -1
+    );
+    m.def(
+        "msa2_stage1_block_max_fp8",
+        &msa2_stage1_block_max_fp8,
+        "Return Q8K8 block scores and the visible block count of each query.",
+        pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("k_scale"),
+        pybind11::arg("cu_seqlens_q"), pybind11::arg("seq_lens"), pybind11::arg("page_table"),
+        pybind11::arg("max_kv_len") = -1, pybind11::arg("sm_scale") = 0.08838834764831845f,
+        pybind11::arg("init_blocks") = 1, pybind11::arg("local_blocks") = 9,
+        pybind11::arg("is_prefill") = true
+    );
+    m.def(
+        "msa2_stage2_topk_select",
+        &msa2_stage2_topk_select,
+        "Select exact Top128 logical blocks from the Stage1 FP32 scores.",
+        pybind11::arg("score"), pybind11::arg("visible_blocks"),
+        pybind11::arg("init_blocks") = 1, pybind11::arg("local_blocks") = 9,
+        pybind11::arg("out_indices") = pybind11::none(), pybind11::arg("out_lengths") = pybind11::none()
+    );
+    m.def(
+        "msa2_expand_block_indexes",
+        &msa2_expand_block_indexes,
+        "Expand logical blocks into causal physical token indices using the main KV page table.",
+        pybind11::arg("indices"), pybind11::arg("lengths"), pybind11::arg("cu_seqlens_q"),
+        pybind11::arg("seq_lens"), pybind11::arg("main_page_table")
+    );
+    m.def(
+        "msa2_stage3_attention_fp8",
+        &msa2_stage3_attention_fp8,
+        "Run gfx938 sparse Q8KV8 attention over the selected logical blocks.",
+        pybind11::arg("q"), pybind11::arg("kv"), pybind11::arg("indices"), pybind11::arg("lengths"),
+        pybind11::arg("cu_seqlens_q"), pybind11::arg("seq_lens"),
+        pybind11::arg("q_scale"), pybind11::arg("k_scale"), pybind11::arg("v_scale"),
+        pybind11::kw_only(), pybind11::arg("page_table") = pybind11::none(),
+        pybind11::arg("kv_indptr") = pybind11::none(), pybind11::arg("p_scale") = pybind11::none(),
+        pybind11::arg("sm_scale") = 0.0625f, pybind11::arg("num_splits") = 1,
+        pybind11::arg("return_lse") = false, pybind11::arg("out") = pybind11::none(),
+        pybind11::arg("out_lse") = pybind11::none(), pybind11::arg("partial_o") = pybind11::none(),
+        pybind11::arg("partial_lse") = pybind11::none()
+    );
+    m.def(
+        "msa2_stage3_combine_fp8",
+        &msa2_stage3_combine_fp8,
+        "Combine FP32 normalized attention partials using their natural-log LSE.",
+        pybind11::arg("partial_o"), pybind11::arg("partial_lse"), pybind11::kw_only(),
+        pybind11::arg("return_lse") = false, pybind11::arg("out") = pybind11::none(),
+        pybind11::arg("out_lse") = pybind11::none()
+    );
     m.def(
         "msa128_stage2_topk_select",
         &msa128_stage2_topk_select,

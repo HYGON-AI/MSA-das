@@ -1,0 +1,131 @@
+"""gfx938 MSA2 Q8K8 decode, verify and cache-append correctness cases."""
+
+import torch
+
+from stage1_fp8_reference import (
+    BF16, DIM, FP8, check_cache, check_scores, device_int, gfx938, offsets, page_caches,
+)
+from suite_entry import run_correctness_file
+
+
+def test_decode_across_blocks_pages_and_speculative_retry(gfx938):
+    from msa import msa2_stage1_block_max_fp8, msa2_stage1_compress_fp8
+
+    generator = torch.Generator().manual_seed(913)
+    past = [15, 127, 190, 0, 2047]
+    q_lengths = [2, 3, 0, 1, 19]
+    lengths = [p + n for p, n in zip(past, q_lengths)]
+    pages_cpu, cache, scales, raw_tail = page_caches(lengths, gfx938, generator)
+    pages = pages_cpu.to(gfx938)
+    probe = torch.randn(DIM, generator=generator).to(BF16)
+    history = torch.randn(sum(past), DIM, generator=generator).to(BF16)
+    probe_gpu = probe.to(gfx938)
+    accepted_tail = msa2_stage1_compress_fp8(
+        history.to(gfx938), probe_gpu, offsets(past, gfx938),
+        device_int([0] * len(past), gfx938), pages, raw_tail, cache, scales,
+    )
+    saved_tail = accepted_tail.cpu()
+    saved_cache = cache.view(torch.uint8).cpu()
+    saved_scales = scales.cpu()
+    q = torch.randn(sum(q_lengths), 16, DIM, generator=generator).to(FP8)
+    cu = offsets(q_lengths, gfx938)
+    seq = device_int(lengths, gfx938)
+    previous = device_int(past, gfx938)
+    for _ in range(2):
+        # The second append rejects the first draft and retries from the same
+        # accepted tail. Its newly completed blocks must replace stale codes.
+        fresh = torch.randn(sum(q_lengths), DIM, generator=generator).to(BF16)
+        next_tail = msa2_stage1_compress_fp8(
+            fresh.to(gfx938), probe_gpu, cu, previous, pages, accepted_tail, cache, scales,
+            max_new_tokens=max(q_lengths),
+        )
+        raw = [torch.cat((a, b)) for a, b in zip(history.split(past), fresh.split(q_lengths))]
+        check_cache(raw, probe, pages_cpu, cache, scales, next_tail)
+        torch.testing.assert_close(accepted_tail.cpu(), saved_tail, rtol=0, atol=0, equal_nan=True)
+        for request, count in enumerate(past):
+            blocks = torch.arange(count // 16)
+            page = pages_cpu[request, blocks // 8].long()[:, None]
+            slot = (blocks % 8)[:, None] * 4 + torch.arange(4)
+            torch.testing.assert_close(cache.view(torch.uint8).cpu()[page, slot],
+                                       saved_cache[page, slot], rtol=0, atol=0)
+            torch.testing.assert_close(scales.cpu()[page, slot], saved_scales[page, slot],
+                                       rtol=0, atol=0)
+        result = msa2_stage1_block_max_fp8(
+            q.to(gfx938), cache, scales, cu, seq, pages,
+            max_kv_len=max(lengths), init_blocks=0, local_blocks=1, is_prefill=False,
+        )
+        check_scores(result, q, q_lengths, lengths, pages_cpu, cache, scales)
+        prefill = msa2_stage1_block_max_fp8(
+            q.to(gfx938), cache, scales, cu, seq, pages,
+            max_kv_len=max(lengths), init_blocks=0, local_blocks=1,
+        )
+        torch.testing.assert_close(result, prefill, atol=0, rtol=0)
+
+
+def test_empty_append_and_query(gfx938):
+    from msa import msa2_stage1_block_max_fp8, msa2_stage1_compress_fp8
+
+    generator = torch.Generator().manual_seed(514)
+    pages, cache, scales, tail = page_caches([3, 0], gfx938, generator)
+    tail[0, :3] = 0.5
+    cu = offsets([0, 0], gfx938)
+    seq = device_int([3, 0], gfx938)
+    pages = pages.to(gfx938)
+    next_tail = msa2_stage1_compress_fp8(
+        torch.empty((0, DIM), dtype=BF16, device=gfx938),
+        torch.zeros(DIM, dtype=BF16, device=gfx938), cu, seq, pages, tail, cache, scales,
+        max_new_tokens=0,
+    )
+    torch.testing.assert_close(next_tail[0, :3], tail[0, :3], rtol=0, atol=0)
+    assert torch.isnan(scales).all().item()
+    score, visible = msa2_stage1_block_max_fp8(
+        torch.empty((0, 16, DIM), dtype=FP8, device=gfx938), cache, scales, cu, seq, pages,
+        is_prefill=False,
+    )
+    assert score.shape == (0, 32)
+    assert visible.shape == (0,)
+
+
+def test_decode_graph_replays_live_lengths_and_page_table(gfx938):
+    from msa import msa2_stage1_block_max_fp8
+
+    q = torch.zeros((2, 16, DIM))
+    q[:, 0, 0] = 1.0
+    q = q.to(FP8).to(gfx938)
+    cache = torch.zeros((2, 32, DIM))
+    cache[0, 0, 0] = 2.0
+    cache[1, 0, 0] = 4.0
+    cache = cache.to(FP8).to(gfx938)
+    scale = torch.ones((2, 32), device=gfx938)
+    cu = offsets([2], gfx938)
+    seq = device_int([17], gfx938)
+    pages = device_int([[0]], gfx938)
+
+    def launch():
+        return msa2_stage1_block_max_fp8(
+            q, cache, scale, cu, seq, pages, sm_scale=1.0,
+            init_blocks=0, local_blocks=1, is_prefill=False,
+        )
+
+    with torch.cuda.device(gfx938):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            launch()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            score, visible = launch()
+        graph.replay()
+        assert visible.tolist() == [1, 2]
+        torch.testing.assert_close(score[:, 0].cpu(), torch.tensor([-torch.inf, 2.0 * 1.44269504]))
+
+        seq.fill_(18)
+        pages.fill_(1)
+        graph.replay()
+        assert visible.tolist() == [2, 2]
+        torch.testing.assert_close(score[:, 0].cpu(), torch.full((2,), 4.0 * 1.44269504))
+
+
+if __name__ == "__main__":
+    run_correctness_file(__file__)

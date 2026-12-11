@@ -25,10 +25,12 @@ def get_features_args():
     features_args.append(f"-DFLASH_MLA_BF16_TYPE={bf16_type}")
     return features_args
 
-def get_arch_flags():
-    arch_flags = []
-    arch_flags.append("--offload-arch=gfx938,gfx936,gfx928")
-    return arch_flags
+def get_build_archs():
+    raw = os.environ.get("MSA_BUILD_ARCHS", "gfx938,gfx936,gfx928")
+    targets = tuple(dict.fromkeys(raw.replace(";", ",").split(",")))
+    if any(arch not in {"gfx938", "gfx936", "gfx928", "gfx946"} for arch in targets):
+        raise ValueError("MSA_BUILD_ARCHS expects comma-separated gfx938/gfx936/gfx928/gfx946")
+    return targets
 
 def get_code_object_version():
     override = os.getenv("FLASH_MLA_CODE_OBJECT_VERSION")
@@ -128,6 +130,8 @@ def get_host_cxx_standard_flag():
 
 this_dir = os.path.dirname(os.path.abspath(__file__))
 os.environ['PYTORCH_NVCC'] = 'aicc'
+targets = get_build_archs()
+legacy_targets = [arch for arch in targets if arch != "gfx946"]
 
 hytlass_submodule = "csrc/hytlass"
 hytlass_override = os.environ.get("MSA_HYTLASS_DIR")
@@ -136,10 +140,10 @@ hytlass_dir = (
     if hytlass_override else Path(this_dir) / hytlass_submodule
 )
 hytlass_header = hytlass_dir / "include/hytlass/hytlass.h"
-if not hytlass_override and not hytlass_header.is_file():
+if legacy_targets and not hytlass_override and not hytlass_header.is_file():
     subprocess.run(["git", "submodule", "update", "--init", "--", hytlass_submodule],
                    cwd=this_dir, check=True)
-if not hytlass_header.is_file():
+if legacy_targets and not hytlass_header.is_file():
     raise RuntimeError(f"Missing HYTLASS headers in {hytlass_dir}. See README.md.")
 
 cxx_args = [
@@ -169,8 +173,8 @@ aicc_flags = [
 
 
 ext_modules = []
-ext_modules.append(
-    CUDAExtension(
+if legacy_targets:
+    ext_modules.append(CUDAExtension(
         name="msa.cuda",
         sources=[
             "csrc/api/api.cpp",
@@ -183,6 +187,14 @@ ext_modules.append(
             "csrc/gfx93/msa/stage2/msa128_expand.cu",
             "csrc/gfx93/msa/stage3/msa128_stage3.cu",
             "csrc/gfx93/msa/stage3/msa128_combine.cu",
+            "csrc/gfx93/msa2/stage1/msa2_stage1_block_max.cu",
+            "csrc/gfx93/msa2/stage1/msa2_stage1_compress_fp8_gfx938.cu",
+            "csrc/gfx93/msa2/stage1/msa2_stage1_prefill_fp8_gfx938.cu",
+            "csrc/gfx93/msa2/stage1/msa2_stage1_decode_fp8_gfx938.cu",
+            "csrc/gfx93/msa2/stage2/msa2_stage2_gfx938.cu",
+            "csrc/gfx93/msa2/stage3/msa2_stage3.cu",
+            "csrc/gfx93/msa2/stage3/msa2_stage3_attention_gfx938.cu",
+            "csrc/gfx93/msa2/stage3/msa2_stage3_combine_gfx938.cu",
         ],
         extra_compile_args={
             "cxx": cxx_args + get_features_args(),
@@ -198,7 +210,7 @@ ext_modules.append(
                 # "-mllvm -enable-num-vgprs-512=true",
                 # "-mllvm -allow-cse-cross-bb-convergent-call=true",
                 # "-mllvm -full-vectorize-slp=true",
-            ] + get_features_args() + get_arch_flags() + aicc_flags
+            ] + get_features_args() + ["--offload-arch=" + ",".join(legacy_targets)] + aicc_flags
         },
         include_dirs=[
             Path(this_dir) / "csrc",
@@ -207,8 +219,36 @@ ext_modules.append(
             hytlass_dir / "include",
             Path(this_dir) / "csrc" / "gfx93" / "prefill" / "sparse" / "dsa_mls" / "legacy" / "include",
         ],
+    ))
+
+if "gfx946" in targets:
+    root = Path(this_dir)
+    source_root = root / "csrc/gfx94/msa2"
+    device_sources = sorted(source_root.glob("stage*/**/*.cu"))
+    # hipify leaves .hip siblings next to its .cu inputs on repeated builds.
+    # Only add hand-written HIP sources that have no corresponding CUDA input.
+    device_sources += sorted(
+        src for src in source_root.glob("stage*/**/*.hip")
+        if not src.with_suffix(".cu").is_file()
     )
-)
+    if not device_sources:
+        raise RuntimeError("MSA_BUILD_ARCHS=gfx946 requires the MSA2 stage source files")
+    ext_modules.append(CUDAExtension(
+        name="msa._msa2",
+        sources=["csrc/api/msa2_module.cpp"] + [
+            src.relative_to(root).as_posix() for src in device_sources
+        ],
+        include_dirs=[str(root / "csrc"), str(source_root)],
+        extra_compile_args={
+            "cxx": cxx_args,
+            "nvcc": ["-O3", "-std=c++20", "--offload-arch=gfx946",
+                     f"-mcode-object-version={code_object_version}",
+                     "-DHIP_ENABLE_WARP_SYNC_BUILTINS",
+                     "-Xarch_device", "-mllvm=-support-512-vgprs=true",
+                     "-mllvm=-vgpr-greedy-alloc-mode=local-wave",
+                     "-Rpass-analysis=kernel-resource-usage"],
+        },
+    ))
 
 def _find_rocm_home():
     for variable in ("ROCM_HOME", "ROCM_PATH", "DTKROOT"):

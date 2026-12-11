@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # fp8
 /opt/rocm-6.3.3/bin/xprof --sections speed_of_light,memory_workload,memory_chart,occupancy,instruction_statistics,compute_workload,wave_state,cache_counter,umc_statistics,utcl2_statistics --output-dir out --enable-sqtt --target-se 1 --target-cu 1  \
 --kernels msa_decode_nopage_64_h4_splitkv_fp8 \

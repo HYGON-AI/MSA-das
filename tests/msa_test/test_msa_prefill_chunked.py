@@ -6,6 +6,8 @@ disposable child because an HSA VMFault terminates the calling process.  A
 driver-level crash is therefore reported as an ordinary non-zero child exit
 instead of killing the controller.
 
+Results are printed to the terminal by default. Pass --output-dir to save them.
+
 The default shape mirrors the failed 128K-prefix serving run at its first
 cache-hit chunk: Q=16384, local Q64/KV4, D=128, Top16*page128=2048 indexes and
 a contiguous 189952-token KV pool.
@@ -46,7 +48,6 @@ from pathlib import Path
 # )
 KERNEL_NAME = ("msa_prefill_nopage_64_h4bt")
 THIS_FILE = Path(__file__).resolve()
-DEFAULT_OUTPUT_DIR = THIS_FILE.parent / "results/flash-mla-prefill-kernel-20260907"
 SKIP_EXIT_CODE = 77
 
 
@@ -62,7 +63,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--query-len", type=int, default=16384)
     parser.add_argument("--capacity-tokens", type=int, default=189952)
     parser.add_argument("--timeout", type=int, default=300)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--output-dir", type=Path, help="save case logs and summary to this directory")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
@@ -227,7 +228,9 @@ def controller_main(args: argparse.Namespace) -> None:
     cases = (
         ["all-valid", "invalid-padding"] if args.case == "both" else [args.case]
     )
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = args.output_dir
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
     summary = []
     failed = False
     skipped = False
@@ -235,8 +238,6 @@ def controller_main(args: argparse.Namespace) -> None:
     for case in cases:
         result = run_child(case, args)
         print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
-        log_path = args.output_dir / f"{case}.log"
-        log_path.write_text(result.stdout, encoding="utf-8")
         if result.returncode == 0 and "CASE_RESULT=PASS" in result.stdout:
             status = "PASS"
         elif result.returncode == SKIP_EXIT_CODE:
@@ -245,20 +246,20 @@ def controller_main(args: argparse.Namespace) -> None:
         else:
             status = "FAIL"
             failed = True
-        summary.append(
-            {
-                "case": case,
-                "status": status,
-                "returncode": result.returncode,
-                "log": str(log_path),
-            }
-        )
+        entry = {"case": case, "status": status, "returncode": result.returncode}
+        if output_dir is not None:
+            log_path = output_dir / f"{case}.log"
+            log_path.write_text(result.stdout, encoding="utf-8")
+            entry["log"] = str(log_path)
+        summary.append(entry)
 
-    summary_path = args.output_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    summary_json = json.dumps(summary, indent=2)
     print("\n=== summary ===")
-    print(json.dumps(summary, indent=2))
-    print(f"summary={summary_path}")
+    print(summary_json)
+    if output_dir is not None:
+        summary_path = output_dir / "summary.json"
+        summary_path.write_text(summary_json + "\n", encoding="utf-8")
+        print(f"summary={summary_path}")
     if failed:
         print("RESULT=FAIL")
         raise SystemExit(1)
