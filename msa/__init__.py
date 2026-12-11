@@ -25,6 +25,14 @@ if find_spec(__name__ + ".cuda") is not None:
         packed_q_batch_ids_and_pos,
         build_msa128_page_table_from_kv_indices,
     )
+    from .cuda import (
+        msa2_expand_block_indexes,
+        msa2_stage1_block_max_fp8,
+        msa2_stage1_compress_fp8,
+        msa2_stage2_topk_select,
+        msa2_stage3_attention_fp8,
+        msa2_stage3_combine_fp8,
+    )
 
 __all__ = [
     "get_mla_metadata",
@@ -41,4 +49,10 @@ __all__ = [
     "remap_logical_tokens_through_page_table",
     "packed_q_batch_ids_and_pos",
     "build_msa128_page_table_from_kv_indices",
+    "msa2_stage1_block_max_fp8",
+    "msa2_stage1_compress_fp8",
+    "msa2_stage2_topk_select",
+    "msa2_expand_block_indexes",
+    "msa2_stage3_attention_fp8",
+    "msa2_stage3_combine_fp8",
 ] if "msa128_stage1_page_max" in globals() else []
