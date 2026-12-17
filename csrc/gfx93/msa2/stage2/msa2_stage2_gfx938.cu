@@ -1,0 +1,540 @@
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+#include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <hip/hip_runtime.h>
+
+#include "msa2_stage2.h"
+
+namespace {
+
+constexpr int kTopK = 128;
+constexpr int kMaxBlocks = 65536;
+constexpr int kBlockTokens = 16;
+constexpr int kPageTokens = 128;
+constexpr int kBlocksPerPage = kPageTokens / kBlockTokens;
+constexpr int kWaveSize = 64;
+constexpr int kRadixBits = 8;
+constexpr int kBins = 1 << kRadixBits;
+constexpr int kWholeBin = kTopK;  // The ordinary rank is at most 127 since local >= 1.
+constexpr unsigned kInvalidKey = ~0u;
+
+enum class TopkMode { Direct, Segment, Merge };
+
+struct alignas(8) Candidate {
+    unsigned key;
+    int id;
+};
+
+struct TopkParams {
+    const float* score;
+    const int* visible_blocks;
+    int64_t stride;
+    int init;
+    int local;
+    int* indices;
+    int* lengths;
+    Candidate* parts = nullptr;
+    int segments = 0;
+};
+
+template <int Waves>
+struct SelectionStorage {
+    unsigned histogram[kBins];
+    unsigned lower[Waves];
+    unsigned upper[Waves];
+    unsigned counts[Waves];
+};
+
+__device__ __forceinline__ unsigned score_key(unsigned bits) {
+    // Order the original FP32 bits, including subnormals. Reserve 0 for absent
+    // entries and the largest key for NaNs in the ranked range.
+    const unsigned magnitude = bits & 0x7fffffffu;
+    if (magnitude > 0x7f800000u) return kInvalidKey;
+    if (magnitude == 0) bits = 0;
+    return (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
+}
+
+template <int Items>
+__device__ __forceinline__ void load_keys(
+    unsigned (&keys)[Items], const float* score, int start, int init, int end, int visible) {
+    // Consecutive IDs per thread make the final prefix scan stable. memcpy
+    // allows vector loads even for rows with an odd stride or storage offset.
+    static_assert(Items % 4 == 0);
+    if (start + Items <= visible) {
+        __builtin_memcpy(keys, score + start, sizeof(keys));
+    } else if (start < end) {
+        #pragma unroll
+        for (int i = 0; i < Items; ++i)
+            keys[i] = start + i < end ? __float_as_uint(score[start + i]) : 0;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) keys[i] = 0;
+        return;
+    }
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const int id = start + i;
+        const bool live = static_cast<unsigned>(id - init) < static_cast<unsigned>(end - init);
+        keys[i] = live ? score_key(keys[i]) : 0;
+    }
+}
+
+template <int Delta>
+__device__ __forceinline__ void reduce_pair(unsigned& lo, unsigned& hi) {
+    constexpr int xor_lane = 0x1f | (Delta << 10);
+    lo = min(lo, static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(lo, xor_lane)));
+    hi = max(hi, static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(hi, xor_lane)));
+}
+
+template <int Waves, int Items>
+__device__ __forceinline__ void reduce_bounds(
+    SelectionStorage<Waves>& storage, const unsigned (&keys)[Items],
+    int lane, int wave, unsigned& lo, unsigned& hi) {
+    lo = ~0u;
+    hi = 0;
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        // Zero wraps to UINT_MAX, leaving lo = minimum live key minus one.
+        lo = min(lo, keys[i] - 1u);
+        hi = max(hi, keys[i]);
+    }
+    reduce_pair<1>(lo, hi);
+    reduce_pair<2>(lo, hi);
+    reduce_pair<4>(lo, hi);
+    reduce_pair<8>(lo, hi);
+    reduce_pair<16>(lo, hi);
+    lo = min(lo, __shfl_xor(lo, 32, kWaveSize));
+    hi = max(hi, __shfl_xor(hi, 32, kWaveSize));
+    if (lane == 0) {
+        storage.lower[wave] = lo;
+        storage.upper[wave] = hi;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int w = 0; w < Waves; ++w) {
+        lo = min(lo, storage.lower[w]);
+        hi = max(hi, storage.upper[w]);
+    }
+}
+
+__device__ __forceinline__ unsigned wave_prefix(unsigned x) {
+    // Inclusive scan within each DPP row of 16, then add preceding row totals.
+    x += __builtin_amdgcn_mov_dpp(x, 0x111, 0xf, 0xf, true);
+    x += __builtin_amdgcn_mov_dpp(x, 0x112, 0xf, 0xf, true);
+    x += __builtin_amdgcn_mov_dpp(x, 0x114, 0xf, 0xf, true);
+    x += __builtin_amdgcn_mov_dpp(x, 0x118, 0xf, 0xf, true);
+    // row_bcast:15 to odd rows, then row_bcast:31 to the upper half-wave.
+    x += __builtin_amdgcn_update_dpp(0, x, 0x142, 0xa, 0xf, true);
+    x += __builtin_amdgcn_update_dpp(0, x, 0x143, 0xc, 0xf, true);
+    return x;
+}
+
+__device__ __forceinline__ unsigned find_digit(const unsigned* histogram, int lane, int& rank) {
+    // Each wave scans the same 256 bins in descending order, four per lane.
+    constexpr int kPerLane = kBins / kWaveSize;
+    const int top = kBins - 1 - lane * kPerLane;
+    unsigned bins[kPerLane];
+    unsigned sum = 0;
+    #pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+        bins[i] = histogram[top - i];
+        sum += bins[i];
+    }
+    unsigned above = wave_prefix(sum) - sum;
+    unsigned found = 0;
+    #pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+        const unsigned after = above + bins[i];
+        if (above < rank && after >= rank) {
+            // If the whole bin fits, lower digits cannot change the result.
+            const unsigned remaining = after == rank ? kWholeBin : rank - above;
+            found = ((top - i) << kRadixBits) | remaining;
+        }
+        above = after;
+    }
+    const int winner = __builtin_ctzll(__ballot(found != 0));
+    const unsigned selected = __builtin_amdgcn_readlane(found, winner);
+    rank = selected & (kBins - 1);
+    return selected >> kRadixBits;
+}
+
+template <int Threads, int Items>
+__device__ __forceinline__ unsigned radix_cut(
+    unsigned* histogram, const unsigned (&keys)[Items], int width, int lane, int& rank) {
+    if (width == 1) return 1;  // All live scores are equal.
+    unsigned prefix = 0;
+    unsigned mask = 0;
+    #pragma unroll 1
+    for (int pass = 0; pass < 32 / kRadixBits; ++pass) {
+        const int shift = max(0, width - kRadixBits * (pass + 1));
+        #pragma unroll
+        for (int i = threadIdx.x; i < kBins; i += Threads) histogram[i] = 0;
+        __syncthreads();
+        const unsigned lower = max(prefix, 1u);
+        const unsigned upper = prefix | ~mask;
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            const unsigned key = keys[i];
+            if (key - lower <= upper - lower)
+                atomicAdd(&histogram[(key >> shift) & (kBins - 1)], 1u);
+        }
+        __syncthreads();
+        prefix |= find_digit(histogram, lane, rank) << shift;
+        mask = ~0u << shift;
+        if (rank == kWholeBin || shift == 0) break;
+        __syncthreads();
+    }
+    // A complete lowest bin may start at zero. Never include empty merge slots.
+    return max(1u, prefix);
+}
+
+template <int Waves, int Items>
+__device__ __forceinline__ unsigned select_mask(
+    SelectionStorage<Waves>& storage, const unsigned (&keys)[Items], unsigned cut,
+    int rank, int lane, int wave, int& offset) {
+    static_assert(Items <= 32);
+    unsigned selected = 0, equal = 0;
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) selected |= keys[i] >= cut ? 1u << i : 0;
+    if (rank != kWholeBin) {
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) equal |= keys[i] == cut ? 1u << i : 0;
+        selected ^= equal;
+    }
+    // The two counts fit in 16 bits apiece. Break ties by increasing ID
+    // and compact both sets together, so the output is already ID-sorted.
+    const unsigned tally = __popc(selected) + (__popc(equal) << 16);
+    const unsigned inclusive = wave_prefix(tally);
+    if (lane == kWaveSize - 1) storage.counts[wave] = inclusive;
+    __syncthreads();
+    unsigned prior = inclusive - tally;
+    #pragma unroll
+    for (int w = 0; w < Waves - 1; ++w)
+        if (w < wave) prior += storage.counts[w];
+    if (rank == kWholeBin) {
+        offset = prior;
+        return selected;
+    }
+    const int equal_before = prior >> 16;
+    offset = (prior & 0xffffu) + min(rank, equal_before);
+    const int keep = rank - equal_before;
+    if (keep <= 0) {
+        equal = 0;
+    } else if (__popc(equal) > keep) {
+        unsigned excess = equal;
+        for (int i = 0; i < keep; ++i) excess &= excess - 1;
+        equal ^= excess;
+    }
+    return selected | equal;
+}
+
+template <int Threads, int Items, TopkMode Mode = TopkMode::Direct>
+__global__ __launch_bounds__(Threads) void topk_kernel(TopkParams p) {
+    constexpr int kWaves = Threads / kWaveSize;
+    static_assert(Threads >= kTopK && Threads % kWaveSize == 0);
+    constexpr int kTileSize = Threads * Items;
+
+    const int tid = threadIdx.x;
+    const int lane = tid % kWaveSize;
+    const int wave = __builtin_amdgcn_readfirstlane(tid / kWaveSize);
+    const int64_t row = blockIdx.x;
+    const int visible = p.visible_blocks[row];
+    const int need = kTopK - p.init - p.local;
+    int* out = p.indices + row * kTopK;
+    const bool invalid = visible < 0 || visible > p.stride || visible > kMaxBlocks;
+    if (invalid || visible <= kTopK || need == 0) {
+        if constexpr (Mode == TopkMode::Segment) return;
+        if (tid == 0) p.lengths[row] = invalid ? -1 : min(visible, kTopK);
+        if (tid < kTopK) {
+            if (invalid || tid >= visible) out[tid] = -1;
+            else if (visible <= kTopK || tid < p.init) out[tid] = tid;
+            else out[tid] = visible - kTopK + tid;
+        }
+        return;
+    }
+
+    const int end = visible - p.local;
+    const int segment = Mode == TopkMode::Segment ? blockIdx.y : 0;
+    const int base = segment * kTileSize;
+    const int start = base + tid * Items;
+    Candidate* parts = nullptr;
+    if constexpr (Mode != TopkMode::Direct)
+        parts = p.parts + (row * p.segments + segment) * kTopK;
+    unsigned keys[Items];
+    int ids[Items];
+    if constexpr (Mode == TopkMode::Merge) {
+        // Segments and the candidates in each segment are both in ID order.
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            const Candidate entry = start + i < p.segments * kTopK ? parts[start + i] : Candidate{};
+            keys[i] = entry.key;
+            ids[i] = entry.id;
+        }
+    } else {
+        const float* score = p.score + row * p.stride;
+        if constexpr (Mode == TopkMode::Segment) {
+            const int first = max(p.init, base);
+            const int size = max(0, min(end, base + kTileSize) - first);
+            if (size <= need) {
+                if (tid < kTopK) {
+                    const int id = first + tid;
+                    parts[tid] = tid < size ? Candidate{score_key(__float_as_uint(score[id])), id}
+                                            : Candidate{};
+                }
+                return;
+            }
+        }
+        load_keys(keys, score, start, p.init, end, visible);
+    }
+
+    __shared__ SelectionStorage<kWaves> storage;
+    unsigned lo, hi;
+    reduce_bounds(storage, keys, lane, wave, lo, hi);
+    if (hi == kInvalidKey) {
+        if constexpr (Mode == TopkMode::Segment) {
+            if (tid < kTopK) parts[tid] = {kInvalidKey, 0};
+        } else {
+            if (tid == 0) p.lengths[row] = -1;
+            if (tid < kTopK) out[tid] = -1;
+        }
+        return;
+    }
+    if constexpr (Mode == TopkMode::Direct) {
+        if (hi == lo + 1) {
+            if (tid == 0) p.lengths[row] = kTopK;
+            if (tid < kTopK) out[tid] = tid < kTopK - p.local ? tid : visible - kTopK + tid;
+            return;
+        }
+    }
+
+    // Map live keys to [1, hi - lo] so common leading bits cost no radix passes.
+    const int width = 32 - __clz(hi - lo);
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) keys[i] = max(keys[i], lo) - lo;
+    int rank = need;
+    const unsigned cut = radix_cut<Threads>(storage.histogram, keys, width, lane, rank);
+    int offset;
+    unsigned hits = select_mask(storage, keys, cut, rank, lane, wave, offset);
+    if constexpr (Mode == TopkMode::Segment) {
+        // A candidate discarded here already has "need" better IDs in its own
+        // segment. Restore the original keys for comparison across segments.
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            if (hits & (1u << i)) parts[offset++] = {keys[i] + lo, start + i};
+        }
+        if (tid >= need && tid < kTopK) parts[tid] = {};
+        return;
+    }
+
+    offset += p.init;
+    if constexpr (Mode == TopkMode::Merge) {
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            if (hits & (1u << i)) out[offset++] = ids[i];
+        }
+    } else {
+        while (hits) {
+            out[offset++] = start + __builtin_ctz(hits);
+            hits &= hits - 1;
+        }
+    }
+    if (tid == 0) p.lengths[row] = kTopK;
+    if (tid < p.init) out[tid] = tid;
+    if (tid >= kTopK - p.local && tid < kTopK) out[tid] = visible - kTopK + tid;
+}
+
+__global__ __launch_bounds__(kTopK) void expand_kernel(
+    const int* indices, const int* lengths, const int* offsets, const int* seq_lens,
+    const int* pages, int64_t rows, int64_t batch, int64_t width, int* tokens) {
+    const int tid = threadIdx.x;
+    const int64_t row = blockIdx.x;
+    const int length = lengths[row];
+    __shared__ int64_t request;
+    __shared__ int query_pos;
+    __shared__ int bases[kTopK];
+    __shared__ int counts[kTopK];
+    if (tid == 0) {
+        query_pos = -1;
+        if (length > 0 && length <= kTopK) {
+            // Find the last request start <= row, skipping empty query segments.
+            int64_t lo = 0;
+            int64_t hi = batch;
+            while (lo + 1 < hi) {
+                const int64_t mid = lo + (hi - lo) / 2;
+                if (offsets[mid] <= row) lo = mid;
+                else hi = mid;
+            }
+            request = lo;
+            const int start = offsets[lo];
+            const int stop = offsets[lo + 1];
+            const int seq_len = seq_lens[lo];
+            if (start >= 0 && start <= row && row < stop && stop <= rows && seq_len >= stop - start)
+                query_pos = seq_len - static_cast<int>(stop - row);
+        }
+    }
+    __syncthreads();
+
+    int base = -1;
+    int count = 0;
+    if (query_pos >= 0 && tid < length) {
+        const int block = indices[row * kTopK + tid];
+        if (block >= 0 && block <= query_pos / kBlockTokens && block / kBlocksPerPage < width) {
+            const int physical = pages[request * width + block / kBlocksPerPage];
+            if (physical >= 0 && physical <= INT32_MAX / kPageTokens) {
+                base = physical * kPageTokens + (block % kBlocksPerPage) * kBlockTokens;
+                count = min(kBlockTokens, query_pos - block * kBlockTokens + 1);
+            }
+        }
+    }
+    bases[tid] = base;
+    counts[tid] = count;
+    __syncthreads();
+
+    constexpr int kTokenSlots = kTopK * kBlockTokens;
+    int* out = tokens + row * kTokenSlots;
+    for (int slot = tid; slot < kTokenSlots; slot += kTopK) {
+        const int block_slot = slot / kBlockTokens;
+        const int offset = slot % kBlockTokens;
+        out[slot] = offset < counts[block_slot] ? bases[block_slot] + offset : -1;
+    }
+}
+
+void check_device() {
+    const char* arch = at::cuda::getCurrentDeviceProperties()->gcnArchName;
+    TORCH_CHECK(std::strncmp(arch, "gfx938", 6) == 0 && (arch[6] == ':' || arch[6] == '\0'),
+                "MSA2 Stage2 / Expand requires gfx938, got ", arch);
+}
+
+void check_launch(const char* op) {
+    const auto error = hipGetLastError();
+    TORCH_CHECK(error == hipSuccess, op, " launch failed: ", hipGetErrorString(error));
+}
+
+template <int SegmentSize>
+void launch_segmented(TopkParams p, int rows, const at::TensorOptions& options, hipStream_t stream) {
+    constexpr int kThreads = 256;
+    constexpr int kMergeSize = (kMaxBlocks / SegmentSize) * kTopK;
+    static_assert(kMaxBlocks % SegmentSize == 0 && SegmentSize % kThreads == 0 &&
+                  kMergeSize % kThreads == 0);
+    const int limit = p.stride < kMaxBlocks ? static_cast<int>(p.stride) : kMaxBlocks;
+    p.segments = (limit + SegmentSize - 1) / SegmentSize;
+    // Both kernels run on the allocating stream, including during graph capture.
+    auto parts = at::empty({rows, p.segments, kTopK, static_cast<int64_t>(sizeof(Candidate))},
+                           options.dtype(at::kByte));
+    p.parts = reinterpret_cast<Candidate*>(parts.data_ptr<uint8_t>());
+    topk_kernel<kThreads, SegmentSize / kThreads, TopkMode::Segment>
+        <<<dim3(rows, p.segments), kThreads, 0, stream>>>(p);
+    check_launch("msa2_stage2_topk_select segments");
+    topk_kernel<kThreads, kMergeSize / kThreads, TopkMode::Merge><<<rows, kThreads, 0, stream>>>(p);
+}
+
+void check_int_tensor(
+    const at::Tensor& tensor, const at::Device& device, at::IntArrayRef shape, const char* name) {
+    TORCH_CHECK(tensor.device() == device && tensor.scalar_type() == at::kInt &&
+                    tensor.is_contiguous() && tensor.sizes() == shape,
+                name, " must be contiguous int32 ", shape, " on ", device);
+}
+
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor> msa2_stage2_topk_select(
+    const at::Tensor& score, const at::Tensor& visible_blocks,
+    int64_t init_blocks, int64_t local_blocks,
+    const std::optional<at::Tensor>& out_indices, const std::optional<at::Tensor>& out_lengths) {
+    TORCH_CHECK(score.is_cuda() && score.scalar_type() == at::kFloat &&
+                    score.dim() == 2 && score.is_contiguous(),
+                "score must be contiguous CUDA float32 [R, S]");
+    TORCH_CHECK(init_blocks >= 0 && init_blocks < kTopK &&
+                    local_blocks >= 1 && local_blocks <= kTopK - init_blocks,
+                "forced blocks require init_blocks >= 0, local_blocks >= 1 and a sum <= 128");
+    const auto device = score.device();
+    c10::cuda::CUDAGuard guard{device};
+    check_device();
+    const int64_t rows = score.size(0);
+    TORCH_CHECK(rows <= std::numeric_limits<int>::max(), "row count exceeds the launch grid limit");
+    check_int_tensor(visible_blocks, device, {rows}, "visible_blocks");
+
+    const auto options = visible_blocks.options();
+    auto indices = out_indices ? *out_indices : at::empty({rows, kTopK}, options);
+    auto lengths = out_lengths ? *out_lengths : at::empty({rows}, options);
+    check_int_tensor(indices, device, {rows, kTopK}, "out_indices");
+    check_int_tensor(lengths, device, {rows}, "out_lengths");
+    if (out_indices) {
+        at::assert_no_overlap(indices, score);
+        at::assert_no_overlap(indices, visible_blocks);
+    }
+    if (out_lengths) {
+        at::assert_no_overlap(lengths, score);
+        at::assert_no_overlap(lengths, visible_blocks);
+    }
+    if (out_indices && out_lengths) at::assert_no_overlap(indices, lengths);
+    if (rows == 0) return {indices, lengths};
+
+    const hipStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int64_t stride = score.size(1);
+    TopkParams params{score.data_ptr<float>(), visible_blocks.data_ptr<int>(), stride,
+                      static_cast<int>(init_blocks), static_cast<int>(local_blocks),
+                      indices.data_ptr<int>(), lengths.data_ptr<int>()};
+    // Use fewer waves per row when the grid already covers all CUs.
+    const bool many_rows = rows > at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    if (stride <= 512 || init_blocks + local_blocks == kTopK) {
+        topk_kernel<128, 4><<<rows, 128, 0, stream>>>(params);
+    } else if (stride <= 1024) {
+        if (many_rows)
+            topk_kernel<128, 8><<<rows, 128, 0, stream>>>(params);
+        else
+            topk_kernel<256, 4><<<rows, 256, 0, stream>>>(params);
+    } else if (stride <= 2048) {
+        topk_kernel<256, 8><<<rows, 256, 0, stream>>>(params);
+    } else if (stride <= 4096) {
+        topk_kernel<256, 16><<<rows, 256, 0, stream>>>(params);
+    } else if (many_rows && stride <= 8192) {
+        topk_kernel<256, 32><<<rows, 256, 0, stream>>>(params);
+    } else if (many_rows && stride <= 9216) {
+        topk_kernel<384, 24><<<rows, 384, 0, stream>>>(params);
+    } else if (stride <= 10240) {
+        topk_kernel<512, 20><<<rows, 512, 0, stream>>>(params);
+    } else if (stride <= 16384) {
+        topk_kernel<512, 32><<<rows, 512, 0, stream>>>(params);
+    } else if (many_rows) {
+        launch_segmented<8192>(params, rows, options, stream);
+    } else {
+        launch_segmented<4096>(params, rows, options, stream);
+    }
+    check_launch("msa2_stage2_topk_select");
+    return {indices, lengths};
+}
+
+at::Tensor msa2_expand_block_indexes(
+    const at::Tensor& indices, const at::Tensor& lengths, const at::Tensor& cu_seqlens_q,
+    const at::Tensor& seq_lens, const at::Tensor& main_page_table) {
+    TORCH_CHECK(indices.is_cuda() && indices.dim() == 2, "indices must be CUDA [R, 128]");
+    TORCH_CHECK(main_page_table.dim() == 2, "main_page_table must be [B, max_pages]");
+    const auto device = indices.device();
+    c10::cuda::CUDAGuard guard{device};
+    check_device();
+    const int64_t rows = indices.size(0);
+    const int64_t batch = main_page_table.size(0);
+    const int64_t width = main_page_table.size(1);
+    TORCH_CHECK(rows <= std::numeric_limits<int>::max(), "row count exceeds the launch grid limit");
+    TORCH_CHECK(rows == 0 || batch > 0, "nonempty indices require at least one request");
+    check_int_tensor(indices, device, {rows, kTopK}, "indices");
+    check_int_tensor(lengths, device, {rows}, "lengths");
+    check_int_tensor(cu_seqlens_q, device, {batch + 1}, "cu_seqlens_q");
+    check_int_tensor(seq_lens, device, {batch}, "seq_lens");
+    check_int_tensor(main_page_table, device, {batch, width}, "main_page_table");
+
+    auto tokens = at::empty({rows, kTopK * kBlockTokens}, indices.options());
+    if (rows == 0) return tokens;
+    expand_kernel<<<rows, kTopK, 0, at::cuda::getCurrentCUDAStream().stream()>>>(
+        indices.data_ptr<int>(), lengths.data_ptr<int>(), cu_seqlens_q.data_ptr<int>(),
+        seq_lens.data_ptr<int>(), main_page_table.data_ptr<int>(), rows, batch, width,
+        tokens.data_ptr<int>());
+    check_launch("msa2_expand_block_indexes");
+    return tokens;
+}
