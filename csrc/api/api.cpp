@@ -3,9 +3,9 @@
 #include "sparse_fwd.h"
 #include "sparse_decode.h"
 #include "msa128.h"
-#include "gfx93/msa2/stage1/msa2_stage1.h"
+#include "gfx93/msa2/stage1/common/msa2_stage1.h"
 #include "gfx93/msa2/stage2/msa2_stage2.h"
-#include "gfx93/msa2/stage3/msa2_stage3.h"
+#include "gfx93/msa2/stage3/common/msa2_stage3.h"
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "MSA 128/128";
     m.def(

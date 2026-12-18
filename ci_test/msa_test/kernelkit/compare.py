@@ -1,0 +1,1 @@
+../../../tests/kernelkit/compare.py

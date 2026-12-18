@@ -1,0 +1,1 @@
+../../../tests/kernelkit/generate.py
