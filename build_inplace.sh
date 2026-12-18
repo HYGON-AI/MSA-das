@@ -15,4 +15,12 @@ else
 fi
 
 "$python_bin" setup.py build_ext --inplace --force
-"$python_bin" -c "import msa.cuda as c; print(c.__file__)"
+"$python_bin" - <<'PY'
+import importlib
+import os
+targets = os.getenv("MSA_BUILD_ARCHS", "gfx938,gfx936,gfx928").replace(";", ",").split(",")
+if any(x != "gfx946" for x in targets):
+    print(importlib.import_module("msa.cuda").__file__)
+if "gfx946" in targets:
+    print(importlib.import_module("msa._msa2").__file__)
+PY
