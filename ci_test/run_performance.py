@@ -7,6 +7,7 @@ MSA = [
     "test_msa128_stage1_prefill_fp8_acc_bench.py",
     f"test_msa128_stage1_decode_bf16.py {DECODE}",
     f"test_msa128_stage1_decode_fp8.py {DECODE}",
+    "benchmark_msa128_stage2.py --suite quick --k-end both --output both --csv stage2.csv",
     "test_msa128_sparse_prefill.py",
     "test_msa128_sparse_decoding.py",
     "test_msa128_fp8_prefill.py",

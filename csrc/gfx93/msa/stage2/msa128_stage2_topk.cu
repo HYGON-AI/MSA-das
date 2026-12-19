@@ -1,12 +1,6 @@
-// MSA Stage2: aiter topk_plain AdaptiveTopK + MSA sparse_topk_select contract.
-//
-// Pipeline (matches MSA python/fmha_sm100/csrc/include/sparse_topk_select.cuh):
-//   max_score [Hq, K, Q] fp32
-//     → identity fill when K <= 16
-//     → else transpose to [Hq*Q, K], force begin/end pages to +inf
-//     → AdaptiveTopK k=16 (copied BlockTopkSort)
-//     → clamp idx >= num_valid_pages to -1, sort valid ids ascending, -1 tail
-//     → out [Q, Hq, 16] int32
+// MSA v1 FP32 page scores [H, K, Q] -> ascending int32 page IDs [Q, H, 16].
+// gfx938 fuses forced pages, selection and the final ID sort. Other targets
+// keep the original transpose -> AdaptiveTopK -> clamp/sort pipeline.
 
 #include <algorithm>
 #include <cfloat>
@@ -16,17 +10,17 @@
 #include <hip/hip_runtime.h>
 
 #include <torch/extension.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include "api/msa128.h"
-#include "msa128_stage2_topk_plain.cuh"
+#include "msa128_stage2_topk_gfx938.cuh"
 
 namespace {
 
 using msa128_stage2::topk::kNumThreads;
 using msa128_stage2::topk::kTopK;
-using msa128_stage2::topk::kWarpSize;
 
 constexpr int kTransposeTile = 32;
 constexpr int kTransposeBlockRows = 8;
@@ -113,7 +107,7 @@ __global__ __launch_bounds__(kTransposeTile* kTransposeBlockRows) void transpose
     }
 }
 
-// Fallback when Q or K is not a multiple of 32.
+// Unaligned rows on the generic path.
 __global__ void transpose_force_scalar_kernel(const float* __restrict__ in,
                                               float* __restrict__ out,
                                               uint32_t K,
@@ -180,10 +174,12 @@ void launch_transpose_force(const float* in,
                             uint32_t force_begin,
                             uint32_t force_end_start,
                             uint32_t num_valid_pages,
-                            hipStream_t stream) {
-    if (qo % kTransposeTile == 0 && K % kTransposeTile == 0) {
+                            hipStream_t stream,
+                            bool allow_partial_tiles = false) {
+    if (allow_partial_tiles || (qo % kTransposeTile == 0 && K % kTransposeTile == 0)) {
         dim3 block(kTransposeTile, kTransposeBlockRows);
-        dim3 grid(qo / kTransposeTile, K / kTransposeTile, num_qo_heads);
+        dim3 grid((qo + kTransposeTile - 1) / kTransposeTile,
+                  (K + kTransposeTile - 1) / kTransposeTile, num_qo_heads);
         transpose_force_kernel<<<grid, block, 0, stream>>>(
             in, out, K, qo, force_begin, force_end_start, num_valid_pages);
     } else {
@@ -193,81 +189,33 @@ void launch_transpose_force(const float* in,
     }
 }
 
-struct MSAStage2ScoreRow {
-    const float *data;
-    int stride, force_begin, force_end_start, nvp;
-    __device__ __forceinline__ float operator[](int k) const {
-        return (k < force_begin || (k >= force_end_start && k < nvp))
-                   ? FLT_MAX
-                   : data[static_cast<int64_t>(k) * stride];
-    }
-};
-
-__global__ __launch_bounds__(256, 2) void msa128_stage2_live_topk_kernel(
-    const float *scores, const int *ends, int *output, int K, int Q, int H, int nvp, int fb,
-    int fe_start, bool use_bounds) {
-    int row = blockIdx.x, h = row / Q, q = row % Q, tid = threadIdx.x;
-    MSAStage2ScoreRow input{scores + static_cast<int64_t>(h) * K * Q + q, Q, fb, fe_start, nvp};
-    int limit = K;
-    if (use_bounds) {
-        int pages = static_cast<int>((static_cast<int64_t>(max(ends[q], 0)) + 127) / 128);
-        // Preserve the full sorter when fewer than sixteen pages are visible.
-        if (pages >= 16)
-            limit = min(K, pages);
-    }
-    // The same final 64-element chunk means the wave partition and sort batch
-    // counts are unchanged. Read the few remaining scores and use the full-K
-    // sorter immediately, avoiding the validation scan and possible tie redo.
-    if ((limit + kWarpSize - 1) / kWarpSize == (K + kWarpSize - 1) / kWarpSize)
-        limit = K;
-    extern __shared__ char lds[];
-    __shared__ float vals[16];
-    __shared__ int ids[16];
-    __shared__ int num_equal, redo;
-    {
-        msa128_stage2::topk::BlockTopkSort<64, true, float, int> sort(16, -INFINITY, lds);
-        sort(input, vals, ids, 0, limit);
-    }
-    __syncthreads();
-    if (limit < K) {
-        if (tid == 0) {
-            num_equal = 0;
-            redo = 0;
-        }
-        __syncthreads();
-        float threshold = vals[15];
-        int equal = 0;
-        for (int i = tid; i < limit; i += blockDim.x) {
-            const float value = input[i];
-            equal += value == threshold;
-            if (isnan(value))
-                atomicExch(&redo, 1);
-        }
-        if (equal)
-            atomicAdd(&num_equal, equal);
-        __syncthreads();
-        if (tid == 0) {
-            int selected_equal = 0;
-            for (int i = 0; i < 16; ++i)
-                selected_equal += vals[i] == threshold;
-            redo = redo || (!isfinite(threshold)) || num_equal > selected_equal;
-        }
-        __syncthreads();
-        // Changing the wave partition can change tie choices. Re-run the exact
-        // original full-K sorter if a tie crosses the selected frontier.
-        if (redo) {
-            msa128_stage2::topk::BlockTopkSort<64, true, float, int> sort(16, -INFINITY, lds);
-            sort(input, vals, ids, 0, K);
-        }
-        __syncthreads();
-    }
-    if (tid < 32) {
-        uint32_t key = 0x7fffffffu;
-        if (tid < 16 && ids[tid] >= 0 && ids[tid] < nvp)
-            key = ids[tid];
-        warp_bitonic_sort_asc32(key);
-        if (tid < 16)
-            output[(q * H + h) * 16 + tid] = key == 0x7fffffffu ? -1 : static_cast<int>(key);
+void launch_gfx938(msa128_stage2::gfx938::Params p, hipStream_t stream) {
+    using namespace msa128_stage2::gfx938;
+    const dim3 grid(p.Q, p.H);
+    // A 512-thread block uses two 256-thread groups for legacy tie resolution.
+    if (p.K <= 128) {
+        // Two waves reduce latency on a nearly empty device. With more
+        // rows, two independent 64-page sorts in one wave save the barrier.
+        if (p.Q * p.H < 128)
+            small_top16_kernel<2><<<grid, 128, 0, stream>>>(p);
+        else
+            small_top16_kernel<1><<<grid, 64, 0, stream>>>(p);
+    } else if (p.K <= 256) {
+        small_top16_kernel<4><<<grid, 256, 0, stream>>>(p);
+    } else if (p.K <= kMaxGroupedPages && p.Q * p.H >= 256) {
+        const dim3 groups((p.Q + 7) / 8, p.H), block(256, 2);
+        if (p.K <= 768)
+            select_top16_kernel<8, 12><<<groups, block, 0, stream>>>(p);
+        else if (p.K <= 1152)
+            select_top16_kernel<8, 18><<<groups, block, 0, stream>>>(p);
+        else
+            select_top16_kernel<8, 32><<<groups, block, 0, stream>>>(p);
+    } else if (p.K <= 1280) {
+        select_top16_kernel<1, 5><<<grid, 256, 0, stream>>>(p);
+    } else if (p.K <= 4096) {
+        select_top16_kernel<1, 16><<<grid, 256, 0, stream>>>(p);
+    } else {
+        select_top16_kernel<1, 24, 8><<<grid, dim3(256, 2), 0, stream>>>(p);
     }
 }
 
@@ -301,7 +249,7 @@ at::Tensor msa128_stage2_topk_select(
     TORCH_CHECK(num_valid_pages <= max_k_tiles,
                 "num_valid_pages=", num_valid_pages, " > max_k_tiles=", max_k_tiles);
     TORCH_CHECK(force_begin_blocks >= 0 && force_end_blocks >= 0);
-    TORCH_CHECK(force_begin_blocks + force_end_blocks <= topk,
+    TORCH_CHECK(force_begin_blocks <= topk && force_end_blocks <= topk - force_begin_blocks,
                 "force_begin + force_end exceeds topk");
 
     at::Tensor output_indices;
@@ -346,22 +294,33 @@ at::Tensor msa128_stage2_topk_select(
         return output_indices;
     }
 
-    // Decode graph page tables can be much wider than the live context.
-    // Fuse transpose/select/index sorting and read live bounds on the device.
-    // SGLang adds speculative-tail slots to the 1M request pool, so its
-    // fixed graph extent can contain 8193 rather than exactly 8192 pages.
-    // The row accessor and full-sort fallback support the API limit (<12288).
-    // Preserve the original API/output-buffer path and larger prefill shapes.
     const auto* properties = at::cuda::getCurrentDeviceProperties();
-    const bool live_bounds_device = properties != nullptr &&
+    const bool gfx938 = properties != nullptr &&
         std::string(properties->gcnArchName).rfind("gfx938", 0) == 0;
-    if (k_end.has_value() && k_end->defined() && !output.has_value() &&
-        live_bounds_device && num_qo_heads == 4 && total_qo_len <= 128 && max_k_tiles < 12288) {
-        msa128_stage2_live_topk_kernel<<<H * Q, kNumThreads, 2048, stream>>>(
-            max_score.data_ptr<float>(), k_end->data_ptr<int>(),
-            output_indices.data_ptr<int>(), K, Q, H, nvp, force_begin,
-            force_end_start, force_end == 0);
-        TORCH_CHECK(hipGetLastError() == hipSuccess, "MSA Stage2 live topk launch failed");
+    // The generic path consumes all inputs before writing the output.
+    // Keep it for overlapping, preallocated views of scores or bounds.
+    const bool aliased = output.has_value() &&
+        (at::get_overlap_status(output_indices, max_score) != at::MemOverlapStatus::No ||
+         (k_end.has_value() && k_end->defined() &&
+          at::get_overlap_status(output_indices, *k_end) != at::MemOverlapStatus::No));
+    if (gfx938 && !aliased) {
+        // Forced suffix pages may lie outside the device-side live interval.
+        const int* ends = k_end.has_value() && k_end->defined() && force_end == 0
+            ? k_end->data_ptr<int>() : nullptr;
+        // Very wide prefill rows benefit from coalesced reads even after
+        // accounting for a separate transpose. No TopK values/IDs are staged.
+        const bool transpose = Q >= 256 && K > msa128_stage2::gfx938::kMaxGroupedPages;
+        at::Tensor scores_t;
+        if (transpose) {
+            scores_t = at::empty_like(max_score);
+            launch_transpose_force(max_score.data_ptr<float>(), scores_t.data_ptr<float>(),
+                                   K, Q, H, force_begin, force_end_start, nvp, stream, true);
+        }
+        launch_gfx938({(transpose ? scores_t : max_score).data_ptr<float>(), ends,
+                       output_indices.data_ptr<int>(), static_cast<int>(K), static_cast<int>(Q),
+                       static_cast<int>(H), static_cast<int>(nvp), static_cast<int>(force_begin),
+                       static_cast<int>(force_end_start), transpose}, stream);
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "MSA Stage2 Top16 launch failed");
         return output_indices;
     }
 

@@ -102,10 +102,11 @@ zip -qr out/ci_test_gfx938.zip ci_test LICENSE -i '*.py' LICENSE
 
 ### MSA
 
-[MSA 测试目录](tests/msa_test/) 里的脚本可单独运行。Stage1 见[快速测试](#运行快速测试)。以下三条命令分别验证 Stage2、Expand 和 Stage3 的 FP8 Prefill Graph 回放。
+[MSA 测试目录](tests/msa_test/) 里的脚本可单独运行。Stage1 见[快速测试](#运行快速测试)。以下命令验证 Stage2 选页和动态边界、Expand 以及 Stage3 的 FP8 Prefill Graph 回放。
 
 ```bash
 python3 tests/msa_test/test_msa128_stage2.py
+python3 tests/msa_test/test_msa128_live_topk.py
 python3 tests/msa_test/test_msa128_expand.py
 python3 tests/msa_test/test_msa128_fp8_prefill_graph.py
 ```
@@ -140,6 +141,13 @@ python3 tests/msa2_test/938/test_msa2_stage3_decode_fp8.py -q
 Stage1 覆盖 D128 和 D512 两种量化粒度，跨阶段联测默认用 D128。Stage2 默认包含 Top128、Expand 和上游联测。只测 Top128 时追加 `-k 'topk and not stage1_to'`。Stage3 脚本默认包含三阶段联测，只测 Stage3 时追加 `-k 'not chain'`。
 
 ## 性能测试
+
+**MSA Stage2** 的[独立测试](tests/msa_test/benchmark_msa128_stage2.py)用 GPU Event 测量 Graph 中的 Top16，输出 p50、p90 和临时空间。默认使用 BF16 Stage1 的分数，造数和打分不计时。`--source` 还可选 `stage1-fp8`、`random`、`ties` 和 `equal`。用 `--suite all` 加测大容量短上下文和 Q=128/129 边界。
+
+```bash
+python3 tests/msa_test/benchmark_msa128_stage2.py --suite quick --k-end both --output both \
+    --csv out/msa_stage2/quick.csv
+```
 
 **MSA** 的 FP8 Stage3 脚本先检查正确性，再测性能。只检查正确性时，在命令前加 `MSA128_CORRECTNESS_ONLY=1`。
 
