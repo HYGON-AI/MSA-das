@@ -7,8 +7,8 @@ Q8 / K8 are float8_e4m3fn, accumulation is fp32, q_scale / k_scale are fp32 devi
 The reference dequantizes the exact fp8 values to fp32 and reuses the bf16 test's
 ref_tile_max_score, so any mismatch is the kernel, not quantization.
 
-The kernel pick (MSA_STAGE1_FP8_KERNEL=v8|v7|v6|v4|v1|v2) is cached per process, so running this file
-without it re-executes itself once per version. Each run does accuracy first, then (only if
+The kernel pick (MSA_STAGE1_FP8_KERNEL) is cached per process, so running this file
+without it starts a process for each of v8, v10 and v9. Each run does accuracy first, then (only if
 accuracy passed) performance against the bf16 kernel on the same shapes.
 
 Env:
@@ -16,9 +16,9 @@ Env:
   NUM_RUNS                   timed launches per shape (default 50)
   ROUNDS                     repeat each shape, report the median (default 3)
 
-python3 test_msa128_stage1_fp8.py                       # v1、v2 各跑：精度 → 性能
-MSA_STAGE1_FP8_KERNEL=v1 python3 test_msa128_stage1_fp8.py   # 只跑某一个版本
-MSA128_CORRECTNESS_ONLY=1 python3 test_msa128_stage1_fp8.py  # 只测精度
+python3 test_msa128_stage1_prefill_fp8_acc_bench.py                            # 先测精度，再测性能
+MSA_STAGE1_FP8_KERNEL=v8 python3 test_msa128_stage1_prefill_fp8_acc_bench.py   # 只跑一个版本
+MSA128_CORRECTNESS_ONLY=1 python3 test_msa128_stage1_prefill_fp8_acc_bench.py  # 只测精度
 
 """
 

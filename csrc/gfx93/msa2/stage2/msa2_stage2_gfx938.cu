@@ -20,6 +20,7 @@ constexpr int kBlocksPerPage = kPageTokens / kBlockTokens;
 constexpr int kWaveSize = 64;
 constexpr int kRadixBits = 8;
 constexpr int kBins = 1 << kRadixBits;
+constexpr int kPasses = 32 / kRadixBits;
 constexpr int kWholeBin = kTopK;  // The ordinary rank is at most 127 since local >= 1.
 constexpr unsigned kInvalidKey = ~0u;
 
@@ -44,7 +45,7 @@ struct TopkParams {
 
 template <int Waves>
 struct SelectionStorage {
-    unsigned histogram[kBins];
+    unsigned histogram[kPasses * kBins];
     unsigned lower[Waves];
     unsigned upper[Waves];
     unsigned counts[Waves];
@@ -54,9 +55,8 @@ __device__ __forceinline__ unsigned score_key(unsigned bits) {
     // Order the original FP32 bits, including subnormals. Reserve 0 for absent
     // entries and the largest key for NaNs in the ranked range.
     const unsigned magnitude = bits & 0x7fffffffu;
-    if (magnitude > 0x7f800000u) return kInvalidKey;
-    if (magnitude == 0) bits = 0;
-    return (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
+    const unsigned key = bits ^ ((static_cast<int>(bits) >> 31) | 0x80000000u);
+    return magnitude > 0x7f800000u ? kInvalidKey : (magnitude ? key : 0x80000000u);
 }
 
 template <int Items>
@@ -84,17 +84,17 @@ __device__ __forceinline__ void load_keys(
     }
 }
 
-template <int Delta>
+template <int Control>
 __device__ __forceinline__ void reduce_pair(unsigned& lo, unsigned& hi) {
-    constexpr int xor_lane = 0x1f | (Delta << 10);
-    lo = min(lo, static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(lo, xor_lane)));
-    hi = max(hi, static_cast<unsigned>(__builtin_amdgcn_ds_swizzle(hi, xor_lane)));
+    // The last lane receives a full-wave result after the two row broadcasts.
+    lo = min(lo, static_cast<unsigned>(__builtin_amdgcn_mov_dpp(lo, Control, 0xf, 0xf, true)));
+    hi = max(hi, static_cast<unsigned>(__builtin_amdgcn_mov_dpp(hi, Control, 0xf, 0xf, true)));
 }
 
-template <int Waves, int Items>
+template <bool Probe, int Waves, int Items>
 __device__ __forceinline__ void reduce_bounds(
     SelectionStorage<Waves>& storage, const unsigned (&keys)[Items],
-    int lane, int wave, unsigned& lo, unsigned& hi) {
+    int lane, int wave, bool probe_active, unsigned& lo, unsigned& hi) {
     lo = ~0u;
     hi = 0;
     #pragma unroll
@@ -103,18 +103,27 @@ __device__ __forceinline__ void reduce_bounds(
         lo = min(lo, keys[i] - 1u);
         hi = max(hi, keys[i]);
     }
-    reduce_pair<1>(lo, hi);
-    reduce_pair<2>(lo, hi);
-    reduce_pair<4>(lo, hi);
-    reduce_pair<8>(lo, hi);
-    reduce_pair<16>(lo, hi);
-    lo = min(lo, __shfl_xor(lo, 32, kWaveSize));
-    hi = max(hi, __shfl_xor(hi, 32, kWaveSize));
-    if (lane == 0) {
+    if constexpr (Probe) {
+        // The minimum of the nonempty pair maxima is a lower bound for
+        // the Nth winner if there are at least N such pairs. As for lo,
+        // zero from an empty pair wraps to UINT_MAX and cannot lower it.
+        const unsigned other = __builtin_amdgcn_mov_dpp(hi, 0xb1, 0xf, 0xf, true);
+        if (probe_active) lo = max(hi, other) - 1u;
+    }
+    // XOR 1/2, row rotations 4/8, then row_bcast 15/31 to lane 63.
+    reduce_pair<0xb1>(lo, hi);
+    reduce_pair<0x4e>(lo, hi);
+    reduce_pair<0x124>(lo, hi);
+    reduce_pair<0x128>(lo, hi);
+    reduce_pair<0x142>(lo, hi);
+    reduce_pair<0x143>(lo, hi);
+    if (lane == kWaveSize - 1) {
         storage.lower[wave] = lo;
         storage.upper[wave] = hi;
     }
     __syncthreads();
+    lo = ~0u;
+    hi = 0;
     #pragma unroll
     for (int w = 0; w < Waves; ++w) {
         lo = min(lo, storage.lower[w]);
@@ -145,49 +154,44 @@ __device__ __forceinline__ unsigned find_digit(const unsigned* histogram, int la
         bins[i] = histogram[top - i];
         sum += bins[i];
     }
-    unsigned above = wave_prefix(sum) - sum;
-    unsigned found = 0;
-    #pragma unroll
-    for (int i = 0; i < kPerLane; ++i) {
-        const unsigned after = above + bins[i];
-        if (above < rank && after >= rank) {
-            // If the whole bin fits, lower digits cannot change the result.
-            const unsigned remaining = after == rank ? kWholeBin : rank - above;
-            found = ((top - i) << kRadixBits) | remaining;
-        }
-        above = after;
-    }
-    const int winner = __builtin_ctzll(__ballot(found != 0));
+    // Find the first lane whose inclusive count covers rank. Only this
+    // lane's four-way local result is read back by the wave.
+    static_assert(kPerLane == 4);
+    const unsigned above = wave_prefix(sum) - sum;
+    const int winner = __builtin_ctzll(__ballot(above + sum >= rank));
+    const unsigned delta = rank - above;
+    const unsigned a = bins[0], b = bins[0] + bins[1], c = b + bins[2];
+    const unsigned index = (delta > a) + (delta > b) + (delta > c);
+    const bool full = delta == a || delta == b || delta == c || delta == sum;
+    const unsigned excluded = delta > b ? (delta > c ? c : b) : (delta > a ? a : 0u);
+    const unsigned found = ((top - index) << kRadixBits) | (full ? kWholeBin : delta - excluded);
     const unsigned selected = __builtin_amdgcn_readlane(found, winner);
     rank = selected & (kBins - 1);
     return selected >> kRadixBits;
 }
 
-template <int Threads, int Items>
+template <int Items>
 __device__ __forceinline__ unsigned radix_cut(
     unsigned* histogram, const unsigned (&keys)[Items], int width, int lane, int& rank) {
-    if (width == 1) return 1;  // All live scores are equal.
+    if (width == 1) return 1;  // All surviving scores tie.
     unsigned prefix = 0;
     unsigned mask = 0;
     #pragma unroll 1
-    for (int pass = 0; pass < 32 / kRadixBits; ++pass) {
+    for (int pass = 0; pass < kPasses; ++pass) {
         const int shift = max(0, width - kRadixBits * (pass + 1));
-        #pragma unroll
-        for (int i = threadIdx.x; i < kBins; i += Threads) histogram[i] = 0;
-        __syncthreads();
+        unsigned* bins = histogram + pass * kBins;
         const unsigned lower = max(prefix, 1u);
         const unsigned upper = prefix | ~mask;
         #pragma unroll
         for (int i = 0; i < Items; ++i) {
             const unsigned key = keys[i];
             if (key - lower <= upper - lower)
-                atomicAdd(&histogram[(key >> shift) & (kBins - 1)], 1u);
+                atomicAdd(&bins[(key >> shift) & (kBins - 1)], 1u);
         }
         __syncthreads();
-        prefix |= find_digit(histogram, lane, rank) << shift;
+        prefix |= find_digit(bins, lane, rank) << shift;
         mask = ~0u << shift;
         if (rank == kWholeBin || shift == 0) break;
-        __syncthreads();
     }
     // A complete lowest bin may start at zero. Never include empty merge slots.
     return max(1u, prefix);
@@ -293,8 +297,21 @@ __global__ __launch_bounds__(Threads) void topk_kernel(TopkParams p) {
     }
 
     __shared__ SelectionStorage<kWaves> storage;
+    // Each digit owns its own bins. The bounds barrier also covers clearing.
+    #pragma unroll
+    for (int i = tid; i < kPasses * kBins; i += Threads) storage.histogram[i] = 0;
     unsigned lo, hi;
-    reduce_bounds(storage, keys, lane, wave, lo, hi);
+    // Merge may contain holes between segments. Probe only contiguous
+    // direct/segment input and fall back to exact min on a short live tail.
+    constexpr bool kProbe = Mode != TopkMode::Merge && kTileSize >= 4096;
+    bool probe_active = false;
+    if constexpr (kProbe) {
+        constexpr int span = 2 * Items;
+        const int first = max(p.init, base) - base;
+        const int last = min(end - base, kTileSize) - 1;
+        probe_active = last / span - first / span + 1 >= need;
+    }
+    reduce_bounds<kProbe>(storage, keys, lane, wave, probe_active, lo, hi);
     if (hi == kInvalidKey) {
         if constexpr (Mode == TopkMode::Segment) {
             if (tid < kTopK) parts[tid] = {kInvalidKey, 0};
@@ -305,19 +322,28 @@ __global__ __launch_bounds__(Threads) void topk_kernel(TopkParams p) {
         return;
     }
     if constexpr (Mode == TopkMode::Direct) {
-        if (hi == lo + 1) {
+        // With filtering, hi == lo+1 means that all *survivors* tie. Verify
+        // uniformity before returning the first IDs without a selection scan.
+        bool all_equal = hi == lo + 1;
+        if (probe_active && all_equal) {
+            bool other = false;
+            #pragma unroll
+            for (int i = 0; i < Items; ++i) other |= keys[i] != 0 && keys[i] != hi;
+            all_equal = !__syncthreads_or(other);
+        }
+        if (all_equal) {
             if (tid == 0) p.lengths[row] = kTopK;
             if (tid < kTopK) out[tid] = tid < kTopK - p.local ? tid : visible - kTopK + tid;
             return;
         }
     }
 
-    // Map live keys to [1, hi - lo] so common leading bits cost no radix passes.
+    // Map survivors to [1, hi - lo]. Below-bound keys become padding.
     const int width = 32 - __clz(hi - lo);
     #pragma unroll
     for (int i = 0; i < Items; ++i) keys[i] = max(keys[i], lo) - lo;
     int rank = need;
-    const unsigned cut = radix_cut<Threads>(storage.histogram, keys, width, lane, rank);
+    const unsigned cut = radix_cut(storage.histogram, keys, width, lane, rank);
     int offset;
     unsigned hits = select_mask(storage, keys, cut, rank, lane, wave, offset);
     if constexpr (Mode == TopkMode::Segment) {
@@ -417,10 +443,8 @@ void check_launch(const char* op) {
 
 template <int SegmentSize>
 void launch_segmented(TopkParams p, int rows, const at::TensorOptions& options, hipStream_t stream) {
-    constexpr int kThreads = 256;
-    constexpr int kMergeSize = (kMaxBlocks / SegmentSize) * kTopK;
-    static_assert(kMaxBlocks % SegmentSize == 0 && SegmentSize % kThreads == 0 &&
-                  kMergeSize % kThreads == 0);
+    constexpr int kThreads = SegmentSize == 4096 ? 512 : 256;
+    static_assert(kMaxBlocks % SegmentSize == 0 && SegmentSize % kThreads == 0);
     const int limit = p.stride < kMaxBlocks ? static_cast<int>(p.stride) : kMaxBlocks;
     p.segments = (limit + SegmentSize - 1) / SegmentSize;
     // Both kernels run on the allocating stream, including during graph capture.
@@ -430,7 +454,13 @@ void launch_segmented(TopkParams p, int rows, const at::TensorOptions& options, 
     topk_kernel<kThreads, SegmentSize / kThreads, TopkMode::Segment>
         <<<dim3(rows, p.segments), kThreads, 0, stream>>>(p);
     check_launch("msa2_stage2_topk_select segments");
-    topk_kernel<kThreads, kMergeSize / kThreads, TopkMode::Merge><<<rows, kThreads, 0, stream>>>(p);
+    // Host dispatch bounds all three segment sizes to at most 16 segments.
+    // Each segment emits 128 slots. Size the merge by the actual grid.
+    TORCH_INTERNAL_ASSERT(p.segments <= 16);
+    if (p.segments <= 8)
+        topk_kernel<256, 4, TopkMode::Merge><<<rows, 256, 0, stream>>>(p);
+    else
+        topk_kernel<256, 8, TopkMode::Merge><<<rows, 256, 0, stream>>>(p);
 }
 
 void check_int_tensor(
@@ -480,8 +510,10 @@ std::tuple<at::Tensor, at::Tensor> msa2_stage2_topk_select(
     TopkParams params{score.data_ptr<float>(), visible_blocks.data_ptr<int>(), stride,
                       static_cast<int>(init_blocks), static_cast<int>(local_blocks),
                       indices.data_ptr<int>(), lengths.data_ptr<int>()};
-    // Use fewer waves per row when the grid already covers all CUs.
-    const bool many_rows = rows > at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    // Small row counts benefit from more waves in the same CTA before
+    // paying for a second launch. More than one row per CU favors reuse.
+    const int cu_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const bool many_rows = rows > cu_count;
     if (stride <= 512 || init_blocks + local_blocks == kTopK) {
         topk_kernel<128, 4><<<rows, 128, 0, stream>>>(params);
     } else if (stride <= 1024) {
@@ -491,20 +523,41 @@ std::tuple<at::Tensor, at::Tensor> msa2_stage2_topk_select(
             topk_kernel<256, 4><<<rows, 256, 0, stream>>>(params);
     } else if (stride <= 2048) {
         topk_kernel<256, 8><<<rows, 256, 0, stream>>>(params);
+    } else if (!many_rows && stride <= 4096) {
+        topk_kernel<512, 8><<<rows, 512, 0, stream>>>(params);
+    } else if (!many_rows && stride <= 6144) {
+        topk_kernel<768, 8><<<rows, 768, 0, stream>>>(params);
+    } else if (!many_rows && stride <= 8448) {
+        topk_kernel<704, 12><<<rows, 704, 0, stream>>>(params);
+    } else if (!many_rows && stride <= 9216) {
+        topk_kernel<768, 12><<<rows, 768, 0, stream>>>(params);
+    } else if (!many_rows && stride <= 9984) {
+        topk_kernel<832, 12><<<rows, 832, 0, stream>>>(params);
+    } else if (!many_rows && stride <= 10240) {
+        topk_kernel<512, 20><<<rows, 512, 0, stream>>>(params);
+    } else if (!many_rows && stride <= 16384) {
+        // Six to eight segments per row pay off only at low row counts.
+        // Once the grid covers a third of the CUs, avoid the second launch.
+        if (rows < (cu_count + 2) / 3)
+            launch_segmented<2048>(params, rows, options, stream);
+        else if (stride <= 12288)
+            topk_kernel<768, 16><<<rows, 768, 0, stream>>>(params);
+        else
+            topk_kernel<1024, 16><<<rows, 1024, 0, stream>>>(params);
+    } else if (!many_rows) {
+        launch_segmented<4096>(params, rows, options, stream);
     } else if (stride <= 4096) {
         topk_kernel<256, 16><<<rows, 256, 0, stream>>>(params);
-    } else if (many_rows && stride <= 8192) {
+    } else if (stride <= 8192) {
         topk_kernel<256, 32><<<rows, 256, 0, stream>>>(params);
-    } else if (many_rows && stride <= 9216) {
+    } else if (stride <= 9216) {
         topk_kernel<384, 24><<<rows, 384, 0, stream>>>(params);
     } else if (stride <= 10240) {
         topk_kernel<512, 20><<<rows, 512, 0, stream>>>(params);
     } else if (stride <= 16384) {
         topk_kernel<512, 32><<<rows, 512, 0, stream>>>(params);
-    } else if (many_rows) {
-        launch_segmented<8192>(params, rows, options, stream);
     } else {
-        launch_segmented<4096>(params, rows, options, stream);
+        launch_segmented<8192>(params, rows, options, stream);
     }
     check_launch("msa2_stage2_topk_select");
     return {indices, lengths};

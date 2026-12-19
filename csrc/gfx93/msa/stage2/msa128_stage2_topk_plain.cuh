@@ -336,7 +336,8 @@ struct BitonicMerge<64, ascending, T, idxT> {
 
 template <bool ascending, typename T, typename idxT>
 struct BitonicSort<64, ascending, T, idxT> {
-    __device__ static void sort(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
+    // Lanes 0..31 sort descending and 32..63 ascending before the merge.
+    __device__ static void sort_halves(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
         sort_step<T, idxT, 0, 1>(val_arr, idx_arr);
 
         sort_step<T, idxT, 1, 2>(val_arr, idx_arr);
@@ -356,7 +357,10 @@ struct BitonicSort<64, ascending, T, idxT> {
         sort_step<T, idxT, 4, 4>(val_arr, idx_arr);
         sort_step<T, idxT, 4, 2>(val_arr, idx_arr);
         sort_step<T, idxT, 4, 1>(val_arr, idx_arr);
+    }
 
+    __device__ static void sort(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
+        sort_halves(val_arr, idx_arr);
         BitonicMerge<64, ascending, T, idxT>::merge(val_arr, idx_arr);
     }
 };

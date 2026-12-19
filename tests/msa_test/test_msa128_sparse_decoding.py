@@ -64,12 +64,7 @@ def msa128_decode_flops_mem(p: TestParam, t):
     topk = indices.shape[-1]
     num_attended = b * p.s_q * topk
     flop = 2 * p.h_q * num_attended * (p.d_qk + p.d_v)
-    if indices.dim() == 4:
-        num_retrieved = 0
-        for h in range(indices.shape[2]):
-            num_retrieved += int(indices[:, :, h, :].unique().numel())
-    else:
-        num_retrieved = int(indices.unique().numel())
+    num_retrieved = lib.count_retrieved_tokens(t.kv_scope)
     elem = 2
     mem_vol = (
         elem * b * p.s_q * p.h_q * p.d_qk
@@ -299,7 +294,6 @@ def main():
 
         if not result.is_correct:
             failed_cases.append(testcase)
-            sys.exit(1)
 
     console = rich.console.Console(width=140)
     table = rich.table.Table(show_header=True, header_style="bold cyan", title="MSA 128 Stage3 decode TFlops")
@@ -363,6 +357,9 @@ def main():
             print(f"    b={b:<4d}  geomean {geomean(vals):.1f}  max {max(vals):.1f}  "
                   f"e2e {min(us):.0f}-{max(us):.0f} us")
         print("  FLOP = 2 * b * s_q * 64 * 2048 * (128+128). 64:4 may be splitkv at b<CU.")
+
+    if failed_cases:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

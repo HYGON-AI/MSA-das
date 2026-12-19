@@ -1,6 +1,6 @@
 #include <hip/hip_runtime.h>
 
-#include "msa2_stage3_launch.h"
+#include "../common/msa2_stage3_launch.h"
 
 namespace msa2_stage3 {
 namespace {

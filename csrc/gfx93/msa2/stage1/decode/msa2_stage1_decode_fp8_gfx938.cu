@@ -1,4 +1,4 @@
-#include "msa2_stage1_score.cuh"
+#include "../common/msa2_stage1_score.cuh"
 
 namespace msa2_stage1 {
 namespace {

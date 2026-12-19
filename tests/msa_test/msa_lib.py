@@ -475,7 +475,8 @@ def count_flop_and_mem_vol(p: TestParam, t: Testcase) -> FlopsAndMemVolStatistic
     total_topk = (p.s_q*p.topk) if t.topk_length is None else t.topk_length.sum().item()
     indices_valid_mask = (t.indices >= 0) & (t.indices < p.s_kv)
     if t.topk_length is not None:
-        indices_valid_mask &= (torch.arange(p.topk)[None, None, :].broadcast_to(p.s_q, p.h_kv, p.topk)) < t.topk_length[:, None, None]
+        positions = torch.arange(p.topk, device=t.indices.device)
+        indices_valid_mask &= positions < t.topk_length[:, None, None]
     num_valid_indices = indices_valid_mask.sum().item()
 
     fwd_flop = 2 * total_topk * p.h_q * (p.d_qk + p.d_v)
@@ -493,6 +494,19 @@ class FlopsAndMemVolStatisticsForDecode:
     flop: float
     mem_vol: float
 
+
+def count_retrieved_tokens(kv_scope: KVScope) -> int:
+    """Count distinct cache entries per KV head, excluding padding and masked slots."""
+    indices = kv_scope.indices_in_kvcache
+    if indices.ndim == 3:
+        indices = indices.unsqueeze(2)  # [batch, s_q, h_kv, topk]
+    valid = indices >= 0
+    if kv_scope.topk_length is not None:
+        positions = torch.arange(indices.size(-1), device=indices.device)
+        valid &= positions < kv_scope.topk_length[:, None, None, None]
+    return sum(head[mask].unique().numel() for head, mask in zip(indices.unbind(2), valid.unbind(2)))
+
+
 def count_flop_and_mem_vol_for_decode(p: TestParam, t: TestcaseForDecode) -> FlopsAndMemVolStatisticsForDecode:
     assert p.decode
     b = p.decode.b
@@ -504,19 +518,10 @@ def count_flop_and_mem_vol_for_decode(p: TestParam, t: TestcaseForDecode) -> Flo
         else:
             return int(kv_scope.topk_length.sum().item()) * p.s_q
         
-    def get_num_retrieved_tokens(kv_scope: KVScope) -> int:
-        if kv_scope.topk_length is None:
-            indices = kv_scope.indices_in_kvcache
-        else:
-            indices = kv_scope.indices_in_kvcache.clone()
-            batch, s_q, topk = indices.shape
-            mask = torch.arange(0, topk, device=indices.device).view(1, 1, topk).broadcast_to(batch, s_q, topk) >= kv_scope.topk_length.view(batch, 1, 1)
-            indices[mask] = -1
-        num_unique_tokens = indices.unique().numel()    # type: ignore
-        return num_unique_tokens
-
     num_attended_tokens = get_num_attended_tokens(t.kv_scope) + (get_num_attended_tokens(t.extra_kv_scope) if t.extra_kv_scope is not None else 0)
-    num_retrieved_tokens = get_num_retrieved_tokens(t.kv_scope) + (get_num_retrieved_tokens(t.extra_kv_scope) if t.extra_kv_scope is not None else 0)
+    num_retrieved_tokens = count_retrieved_tokens(t.kv_scope)
+    if t.extra_kv_scope is not None:
+        num_retrieved_tokens += count_retrieved_tokens(t.extra_kv_scope)
 
     compute_flop = 2 * p.h_q * num_attended_tokens * (p.d_qk + p.d_v)
     kv_token_size = 656 if p.d_qk == 576 else 576   # Assume FP8 KV Cache
