@@ -23,6 +23,10 @@ on:
       run_tests:
         required: true
         type: boolean
+      run_performance:
+        description: Run performance suite after correctness tests pass
+        type: boolean
+        default: true
       source_sha:
         description: Approved PR head SHA, or empty to use the caller's commit
         type: string
@@ -186,5 +190,122 @@ jobs:
           path: |
             output/**/*.xml
             output/**/logs/**
+          if-no-files-found: warn
+          retention-days: 7
+
+  performance:
+    if: ${{ inputs.run_tests && inputs.run_performance }}
+    needs: [build, correctness]
+    runs-on: hygon-bw1100-1card
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ inputs.dtk_version }}-rockylinux8.6-py${{ inputs.py_version }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      AICC_INSTALLER_URL: ${{ vars.AICC_INSTALLER_URL }}
+      RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+      PYTHONUNBUFFERED: '1'
+      DTK_VER: ${{ inputs.dtk_ver }}
+      PYTHON_VERSION: ${{ inputs.py_version }}
+      NUMPY_VERSION: ${{ inputs.numpy_version }}
+      TORCH_VERSION: ${{ inputs.torch_version }}
+      PYTHON: python3
+    steps:
+      - name: Mask internal endpoints
+        env:
+          HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+        run: |
+          for val in "${HARBOR_SITE:-}" "${PYPI_URL:-}" "${RESOURCE_SERVER_URL:-}" "${AICC_INSTALLER_URL:-}"; do
+            [[ -n "$val" ]] || continue
+            echo "::add-mask::$val"
+            host="${val#*://}"
+            host="${host%%/*}"
+            [[ -n "$host" ]] && echo "::add-mask::$host"
+            host_only="${host%%:*}"
+            [[ -n "$host_only" ]] && echo "::add-mask::$host_only"
+          done
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: Merge PR base
+        if: ${{ inputs.base_sha != '' }}
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          merge_date=$(git show -s --format=%cI HEAD)
+          GIT_AUTHOR_DATE="$merge_date" GIT_COMMITTER_DATE="$merge_date" \
+            git -c user.name='MSA-das CI' -c user.email='ci@localhost' merge --no-edit "$BASE_SHA"
+          git submodule update --init --recursive
+      - name: Download tested wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: wheel-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
+          path: output/dtk${{ inputs.dtk_ver }}/py${{ inputs.py_version }}/torch${{ inputs.torch_version }}
+      - name: Install compiler and test dependencies
+        run: bash .github/scripts/setup-env.sh --mode test
+      - name: Verify allocated HCU
+        run: |
+          source .github/scripts/common.sh
+          "$PYTHON" - <<'PY'
+          import torch
+
+          if not torch.version.hip:
+              raise SystemExit('Tests require an HCU/HIP Torch build')
+          count = torch.cuda.device_count()
+          if count != 1:
+              raise SystemExit(f'Expected exactly one ARC-allocated HCU, found {count}')
+          props = torch.cuda.get_device_properties(0)
+          arch = getattr(props, 'gcnArchName', 'unknown')
+          print(f'Allocated HCUs: {count}; logical index=0; model={props.name}; arch={arch}')
+          PY
+      - name: Run performance suite on the allocated HCU
+        run: bash .github/scripts/test-performance.sh
+      - name: Publish performance summary
+        if: ${{ always() }}
+        env:
+          PERF_TITLE: Performance / DTK ${{ inputs.dtk_version }} / py${{ inputs.py_version }} / torch ${{ inputs.torch_version }}
+          PERF_DIR: output/dtk${{ inputs.dtk_ver }}/py${{ inputs.py_version }}/torch${{ inputs.torch_version }}/perf
+        run: |
+          "$PYTHON" - <<'PY'
+          import csv
+          import os
+          from pathlib import Path
+
+          perf_dir = Path(os.environ["PERF_DIR"])
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          csv_files = sorted(perf_dir.glob("**/*.csv")) if perf_dir.exists() else []
+          lines = [f"### Performance Summary: {os.environ['PERF_TITLE']}", ""]
+          if not csv_files:
+              lines.append("_No performance CSV reports generated._")
+          else:
+              lines.extend(["| Report | Rows |", "| --- | ---: |"])
+              for path in csv_files:
+                  rel = path.relative_to(perf_dir).as_posix()
+                  with path.open(newline="", encoding="utf-8") as fh:
+                      rows = sum(1 for _ in csv.DictReader(fh))
+                  lines.append(f"| `{rel}` | {rows} |")
+          lines.append("")
+          text = "\n".join(lines) + "\n"
+          if summary_file:
+              with Path(summary_file).open("a", encoding="utf-8") as fh:
+                  fh.write(text)
+          else:
+              print(text)
+          PY
+      - name: Upload performance reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: performance-reports-dtk${{ inputs.dtk_ver }}-py${{ inputs.py_version }}-torch${{ inputs.torch_version }}
+          path: output/dtk${{ inputs.dtk_ver }}/py${{ inputs.py_version }}/torch${{ inputs.torch_version }}/perf/**
           if-no-files-found: warn
           retention-days: 7

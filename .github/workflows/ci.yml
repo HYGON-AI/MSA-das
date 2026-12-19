@@ -86,6 +86,7 @@ jobs:
             numpy_version: '1.25.2'
             torch_version: '2.11.0'
             run_tests: true
+            run_performance: true
           - name: DTK 26.10 / py3.12 / torch 2.13.0
             dtk_version: '26.10'
             dtk_ver: '2610'
@@ -93,6 +94,7 @@ jobs:
             numpy_version: '1.26.4'
             torch_version: '2.13.0'
             run_tests: true
+            run_performance: true
     uses: ./.github/workflows/_build-test-wheel.yml
     with:
       dtk_version: ${{ matrix.dtk_version }}
@@ -101,6 +103,7 @@ jobs:
       numpy_version: ${{ matrix.numpy_version }}
       torch_version: ${{ matrix.torch_version }}
       run_tests: ${{ matrix.run_tests }}
+      run_performance: ${{ matrix.run_performance }}
       source_sha: ${{ github.event.pull_request.head.sha || github.sha }}
       base_sha: ${{ github.event.pull_request.base.sha || '' }}
 

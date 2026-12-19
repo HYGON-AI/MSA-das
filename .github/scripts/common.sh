@@ -4,6 +4,7 @@
 # Source this file in every step: exports do not persist between Actions steps.
 set -eo pipefail
 export DTK_ROOT="${DTK_ROOT:-/opt/dtk}"
+# shellcheck source=/dev/null
 source "${DTK_ROOT}/env.sh"
 
 # Ensure a GCC >= 9 host compiler with -std=c++20 support is active on Rocky Linux 8.
