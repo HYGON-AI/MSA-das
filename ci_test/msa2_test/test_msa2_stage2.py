@@ -304,6 +304,17 @@ def test_topk_graph_replays_live_visibility_and_scores(gfx938, width):
         graph.replay()
         check_topk(out, score, visible, 1, 9)
 
+        # Move the NaN into the forced tail. A single negative score must
+        # switch key conversion on replay without changing the zero tie.
+        visible.copy_(device_int([131, width - 1], gfx938))
+        score[0, 0] = torch.nan
+        score[0, 1] = -1.0
+        score[0, 2] = -0.0
+        score[0, 121] = torch.inf
+        score[0, 122:] = torch.nan
+        graph.replay()
+        check_topk(out, score, visible, 1, 9)
+
 
 if __name__ == "__main__":
     run_correctness_file(__file__)

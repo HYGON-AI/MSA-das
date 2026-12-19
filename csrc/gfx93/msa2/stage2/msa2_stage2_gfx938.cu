@@ -55,17 +55,18 @@ __device__ __forceinline__ unsigned score_key(unsigned bits) {
     // Order the original FP32 bits, including subnormals. Reserve 0 for absent
     // entries and the largest key for NaNs in the ranked range.
     const unsigned magnitude = bits & 0x7fffffffu;
-    const unsigned key = bits ^ ((static_cast<int>(bits) >> 31) | 0x80000000u);
-    return magnitude > 0x7f800000u ? kInvalidKey : (magnitude ? key : 0x80000000u);
+    // Unsigned negation reverses negative values and maps -0 to the same key as +0.
+    const unsigned key = (bits & 0x80000000u) ? 0u - bits : bits ^ 0x80000000u;
+    return magnitude > 0x7f800000u ? kInvalidKey : key;
 }
 
 template <int Items>
 __device__ __forceinline__ void load_keys(
-    unsigned (&keys)[Items], const float* score, int start, int init, int end, int visible) {
+    unsigned (&keys)[Items], const float* score, int start, int init, int end, int64_t stride) {
     // Consecutive IDs per thread make the final prefix scan stable. memcpy
     // allows vector loads even for rows with an odd stride or storage offset.
     static_assert(Items % 4 == 0);
-    if (start + Items <= visible) {
+    if (start + Items <= stride) {
         __builtin_memcpy(keys, score + start, sizeof(keys));
     } else if (start < end) {
         #pragma unroll
@@ -76,11 +77,28 @@ __device__ __forceinline__ void load_keys(
         for (int i = 0; i < Items; ++i) keys[i] = 0;
         return;
     }
+    // Stage1 scores are usually nonnegative. In unsigned bit order, any
+    // negative value or NaN exceeds +inf. Exclude masked entries from the
+    // check and arrange for the sign-bit flip to turn them into zero keys.
+    const auto is_live = [&](int i) {
+        return static_cast<unsigned>(start + i - init) < static_cast<unsigned>(end - init);
+    };
+    unsigned maximum = 0;
     #pragma unroll
     for (int i = 0; i < Items; ++i) {
-        const int id = start + i;
-        const bool live = static_cast<unsigned>(id - init) < static_cast<unsigned>(end - init);
-        keys[i] = live ? score_key(keys[i]) : 0;
+        const bool live = is_live(i);
+        const unsigned raw = keys[i];
+        maximum = max(maximum, live ? raw : 0u);
+        keys[i] = live ? raw : 0x80000000u;
+    }
+    if (maximum <= 0x7f800000u) {
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) keys[i] ^= 0x80000000u;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            keys[i] = is_live(i) ? score_key(keys[i]) : 0;
+        }
     }
 }
 
@@ -293,7 +311,7 @@ __global__ __launch_bounds__(Threads) void topk_kernel(TopkParams p) {
                 return;
             }
         }
-        load_keys(keys, score, start, p.init, end, visible);
+        load_keys(keys, score, start, p.init, end, p.stride);
     }
 
     __shared__ SelectionStorage<kWaves> storage;
