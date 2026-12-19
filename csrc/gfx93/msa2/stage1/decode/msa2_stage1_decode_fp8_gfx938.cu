@@ -4,16 +4,20 @@ namespace msa2_stage1 {
 namespace {
 
 constexpr int kMaxPagesPerWave = 8;
+constexpr int kPageGroup = 4;
 static_assert(kMaxPagesPerWave * kBlocksPerPage <= kWaveSize);
 
 #if defined(__gfx938__)
 
 // One wave owns consecutive K pages. Reuse the 4 KiB slot for Q, then
 // stream K through it without barriers or cross-wave dependencies.
-template<int Rows, int ScaleDim>
+template<int Rows, int ScaleDim, bool Grouped = false>
 __device__ __forceinline__ void decode_rows(
     const ScoreParams& p, int first, QueryRow row, int begin, int stop, int8_t* lds, int slot) {
     const int lane = threadIdx.x % kWaveSize;
+    // A single query uses half of the slot. Its MLS can overlap masking
+    // and the page table lookup. Wait before a ragged tile reuses the slot.
+    if constexpr (Rows == 1) load_panel(lds, slot, p.q + int64_t(first) * kPanelBytes);
     if (begin == 0 && lane < Rows) {
         p.visible_blocks[first + lane] = (row.position + lane) / kBlockTokens + 1;
     }
@@ -33,7 +37,10 @@ __device__ __forceinline__ void decode_rows(
                 scores[int64_t(i) * p.score_stride + begin * kBlocksPerPage + lane] = -INFINITY;
             }
         }
-        if (empty) return;
+        if (empty) {
+            if constexpr (Rows == 1) wait_vm();
+            return;
+        }
     }
 
     // One coalesced load supplies all page IDs. Unused lanes hold -1,
@@ -49,14 +56,74 @@ __device__ __forceinline__ void decode_rows(
     float* out = scores + int64_t(group) * p.score_stride;
     const int addr = static_cast<int>(reinterpret_cast<uintptr_t>(lds)) + slot;
     Panel query[Rows];
-    load_queries(lds, slot, p.q + int64_t(first) * kPanelBytes, query);
+    if constexpr (Rows == 1) {
+        wait_vm();
+        read_panel(addr, query[0]);
+        wait_ds();
+    } else {
+        load_queries(lds, slot, p.q + int64_t(first) * kPanelBytes, query);
+    }
 
+    // Keep the next K page in flight across complete groups and the tail.
+    // Only the single-row kernel has room to batch scales and reductions.
     int id = __builtin_amdgcn_readlane(ids, 0);
     issue_page(lds, slot, p.k_cache, id);
-    // Start the scale load with K for a single query. Multi-row
+    int done = 0;
+    if constexpr (Grouped) {
+        static_assert(Rows == 1 && kPageGroup < kWaveSize);
+        #pragma unroll 1
+        for (; done + kPageGroup <= count; done += kPageGroup) {
+            // Lane count holds -1, so the final prefetch is a no-op.
+            int pages[kPageGroup + 1];
+            PageScale<ScaleDim> scales[kPageGroup];
+            float values[kPageGroup][kPanels];
+            #pragma unroll
+            for (int j = 0; j <= kPageGroup; ++j) {
+                pages[j] = __builtin_amdgcn_readlane(ids, done + j);
+            }
+            #pragma unroll
+            for (int j = 0; j < kPageGroup; ++j) {
+                if constexpr (ScaleDim == 128) {
+                    scales[j] = center_scales(p, pages[j], lane);
+                } else {
+                    const int64_t offset = int64_t(pages[j]) * kBlocksPerPage;
+                    scales[j].block = p.k_scale[offset + q_first_block(lane)];
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < kPageGroup; ++j) {
+                Panel keys[kPanels];
+                wait_vm();
+                read_page(addr, keys[0], keys[1]);
+                wait_ds();
+                issue_page(lds, slot, p.k_cache, pages[j + 1]);
+                local_max<ScaleDim == 128>(query, keys, scales[j], values[j], lane);
+            }
+            if constexpr (ScaleDim == 128) {
+                reduce_head_groups(values, lane);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < kPageGroup; ++j) {
+                    values[j][0] = finish_q_first(values[j][0], values[j][1]);
+                }
+            }
+            const int in_page = ScaleDim == 128 ? block_in_page(lane) : q_first_block(lane);
+            if ((ScaleDim == 128 ? lane < 32 : (lane & 8) == 0) && (lane & 3) == 0) {
+                #pragma unroll
+                for (int j = 0; j < kPageGroup; ++j) {
+                    const int b = (start + done + j) * kBlocksPerPage + in_page;
+                    float best = values[j][0];
+                    if constexpr (ScaleDim == 512) best = restore_scale(best, scales[j].block);
+                    out[b] = (b >= p.init_blocks && b < end) ? best * p.alpha : -INFINITY;
+                }
+            }
+            id = pages[kPageGroup];
+        }
+    }
+    // Process leftover pages and short splits one page at a time. Multi-row
     // Verify has enough MMAC work to overlap a later scale load.
     #pragma unroll 1
-    for (int i = 0; i < count; ++i) {
+    for (int i = done; i < count; ++i) {
         const int next = __builtin_amdgcn_readlane(ids, i + 1);
         PageScale<ScaleDim> scale;
         if constexpr (ScaleDim == 128) {
@@ -83,7 +150,7 @@ __device__ __forceinline__ void decode_rows(
 
 #endif  // __gfx938__
 
-template<int Rows, int ScaleDim>
+template<int Rows, int ScaleDim, bool Grouped = false>
 __global__ void stage1_decode_fp8_gfx938(ScoreParams p, int pages_per_wave) {
 #if defined(__gfx938__)
     const int first = blockIdx.x * Rows;
@@ -96,7 +163,17 @@ __global__ void stage1_decode_fp8_gfx938(ScoreParams p, int pages_per_wave) {
     __shared__ __align__(16) int8_t lds[kWaves * kPageBytes];
     const int slot = wave * kPageBytes;
 
-    const QueryRow row = query_row(p, first);
+    // A captured single-token batch may become ragged on replay.
+    // Verify both live offsets before bypassing the binary search.
+    QueryRow row;
+    if (Rows == 1 && p.batch == p.total_q &&
+        p.offsets[first] == first && p.offsets[first + 1] == first + 1) {
+        const int length = p.seq_lens[first];
+        if (length < 1 || length > p.max_kv_len) __builtin_trap();
+        row = {first, (length - 1) / kBlockTokens + 1, length - 1, first + 1};
+    } else {
+        row = query_row(p, first);
+    }
     if constexpr (Rows > 1) {
         if (row.stop - first < Rows) {
             // Ragged Verify can straddle requests or end in a short tile.
@@ -108,7 +185,7 @@ __global__ void stage1_decode_fp8_gfx938(ScoreParams p, int pages_per_wave) {
             return;
         }
     }
-    decode_rows<Rows, ScaleDim>(p, first, row, begin, stop, lds, slot);
+    decode_rows<Rows, ScaleDim, Grouped>(p, first, row, begin, stop, lds, slot);
 #else
     __builtin_trap();
 #endif
@@ -127,7 +204,13 @@ void launch_rows(const ScoreParams& p, int scale_dim, hipStream_t stream) {
     const int splits = (pages - 1) / (span * kWaves) + 1;
     const int y = splits > 65535 ? 65535 : splits;
     const dim3 grid(tiles, y, (splits - 1) / y + 1);
-    if (scale_dim == 128) {
+    if (Rows == 1 && span >= kPageGroup) {
+        if (scale_dim == 128) {
+            stage1_decode_fp8_gfx938<1, 128, true><<<grid, kThreads, 0, stream>>>(p, span);
+        } else {
+            stage1_decode_fp8_gfx938<1, 512, true><<<grid, kThreads, 0, stream>>>(p, span);
+        }
+    } else if (scale_dim == 128) {
         stage1_decode_fp8_gfx938<Rows, 128><<<grid, kThreads, 0, stream>>>(p, span);
     } else {
         stage1_decode_fp8_gfx938<Rows, 512><<<grid, kThreads, 0, stream>>>(p, span);

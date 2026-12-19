@@ -217,27 +217,67 @@ __device__ __forceinline__ void local_max(
     }
 }
 
+// D512 Prefill and grouped Decode use Q first and lit=1. Each lane holds one head's scores for four centers.
+// The 16 heads stay in one DPP row. Bits [5:4] select a block within a
+// panel, bit 2 selects the panel, bits [1:0] select the query.
+__device__ __forceinline__ int q_first_block(int lane) {
+    static_assert(kQHeads == 16 && kCentersPerBlock == 4 && kBlocksPerPage == 8);
+    return (lane >> 4) + (lane & 4);
+}
+
+// The remaining head groups are four lanes apart. Rotate by four and
+// merge the high panel into odd banks, then rotate by eight. Bit 3 is
+// redundant in the result so only lanes with that bit clear write scores.
+__device__ __forceinline__ float finish_q_first(float lo, float hi) {
+    asm volatile("s_nop 1\n\t"
+                 "v_max_f32_dpp %0, %0, %0 row_ror:4 row_mask:0xf bank_mask:0xf\n\t"
+                 "v_max_f32_dpp %0, %1, %1 row_ror:4 row_mask:0xf bank_mask:0xa\n"
+                 : "+&v"(lo) : "v"(hi));
+    asm volatile("s_nop 1\n\tv_max_f32_dpp %0, %0, %0 row_ror:8 row_mask:0xf bank_mask:0xf\n"
+                 : "+v"(lo));
+    return lo;
+}
+
+// K-first MMAC leaves four head groups per center. Bit 4 chooses
+// which panel to keep. Its partner sends only the complementary panel.
+// Issue each exchange across all pages before consuming its result.
+template<int N>
+__device__ __forceinline__ void reduce_head_groups(float (&values)[N][kPanels], int lane) {
+    float other[N], picked[N], opposite[N];
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const float send = (lane & 16) ? values[j][0] : values[j][1];
+        const int bits = __builtin_amdgcn_ds_swizzle(__float_as_int(send), 0x1f | (16 << 10));
+        other[j] = __int_as_float(bits);
+    }
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const float keep = (lane & 16) ? values[j][1] : values[j][0];
+        picked[j] = max2(keep, other[j]);
+    }
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int bits = __builtin_amdgcn_ds_bpermute((lane ^ 32) * 4, __float_as_int(picked[j]));
+        opposite[j] = __int_as_float(bits);
+    }
+    #pragma unroll
+    for (int j = 0; j < N; ++j) values[j][0] = max2(picked[j], opposite[j]);
+}
+
 // K-first, one page for Decode / Verify or a D128 Prefill edge.
 template<int ScaleDim, int Rows>
 __device__ __forceinline__ void score_page(
     const Panel (&query)[Rows], const Panel (&keys)[kPanels], const PageScale<ScaleDim>& scale,
-    int lane, int block, int init, int end, float alpha, float* output) {
+    int lane, int block, int init, int end, float alpha, float* output, int live_rows = Rows) {
     static_assert(kPanels == 2 && kCentersPerBlock == 4 && kBlocksPerPage == 8);
-    float values[kPanels];
-    local_max<true>(query, keys, scale, values, lane);
-    // XOR16 combines head groups. Bit 4 now selects one of the two
-    // panels before a single XOR32 finishes all 16 heads.
-    #pragma unroll
-    for (int t = 0; t < kPanels; ++t) {
-        const int other = __builtin_amdgcn_ds_swizzle(__float_as_int(values[t]), 0x1f | (16 << 10));
-        values[t] = max2(values[t], __int_as_float(other));
-    }
-    const float selected = (lane & 16) ? values[1] : values[0];
-    const float best = max2(selected, __shfl_xor(selected, 32, kWaveSize));
+    float values[1][kPanels];
+    local_max<true>(query, keys, scale, values[0], lane);
+    reduce_head_groups(values, lane);
+    const float best = values[0][0];
     // Require the scale before masking writer lanes. Otherwise AICC emits
     // an extra vmcnt(0) between the score store and the next page read.
     if constexpr (ScaleDim == 512) asm volatile("" :: "v"(scale.block));
-    if (lane < 32 && (lane & 3) < Rows) {
+    if (lane < 32 && (lane & 3) < live_rows) {
         const int b = block + block_in_page(lane);
         float result = best;
         if constexpr (ScaleDim == 512) result = restore_scale(best, scale.block);

@@ -5,14 +5,6 @@ namespace {
 
 #if defined(__gfx938__)
 
-// D512 uses Q first and lit=1. Each lane holds one head's scores for four centers.
-// The 16 heads stay in one DPP row. Bits [5:4] select a block within a
-// panel, bit 2 selects the panel, bits [1:0] select the query.
-__device__ __forceinline__ int q_first_block(int lane) {
-    static_assert(kQHeads == 16 && kCentersPerBlock == 4 && kBlocksPerPage == 8);
-    return (lane >> 4) + (lane & 4);
-}
-
 template<int ScaleDim>
 __device__ __forceinline__ PageScale<ScaleDim> prefill_scale(const ScoreParams& p, int id, int lane) {
     if constexpr (ScaleDim == 128) {
@@ -72,28 +64,31 @@ __device__ __forceinline__ void quad_max(LaneMaxima (&maxima)[kWaves][kPanels]) 
     }
 }
 
-// XOR 1 leaves two query pairs, then XOR 2 leaves one query per lane.
-// Both permutations are independent across panels and pages.
-template<int ScaleDim>
-__device__ __forceinline__ void reduce_quads(
-    LaneMaxima (&maxima)[kWaves][kPanels], const PageScale<ScaleDim> (&scales)[kWaves],
-    float (&values)[kWaves][kPanels], int lane) {
-    if constexpr (ScaleDim == 128) {
-        // K first. Each maximum covers four heads of the same center.
-        // Apply its scale before XOR 1 mixes different centers.
+// A K-first lane holds one D128 center per panel. Scale the two panel
+// maxima together before the first DPP mixes centers with different scales.
+__device__ __forceinline__ void restore_center_scales(
+    LaneMaxima (&maxima)[kWaves][kPanels], const PageScale<128> (&scales)[kWaves]) {
+    static_assert(kPanels == 2);
+    using Pair = float __attribute__((ext_vector_type(2)));
+    #pragma unroll
+    for (int j = 0; j < kWaves; ++j) {
+        const Pair scale = {scales[j].panel[0], scales[j].panel[1]};
         #pragma unroll
-        for (int j = 0; j < kWaves; ++j) {
-            #pragma unroll
-            for (int t = 0; t < kPanels; ++t) {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    float& h = maxima[j][t][i];
-                    h = restore_scale(h, scales[j].panel[t]);
-                    asm volatile("" :: "v"(h));
-                }
-            }
+        for (int i = 0; i < 4; ++i) {
+            Pair h = {maxima[j][0][i], maxima[j][1][i]};
+            h *= scale;
+            // Keep each packed result live until both products have rounded.
+            asm volatile("" :: "v"(h));
+            maxima[j][0][i] = h[0];
+            maxima[j][1][i] = h[1];
         }
     }
+}
+
+// XOR 1 leaves two query pairs, then XOR 2 leaves one query per lane.
+// Both permutations are independent across panels and pages.
+__device__ __forceinline__ void reduce_quads(
+    LaneMaxima (&maxima)[kWaves][kPanels], float (&values)[kWaves][kPanels], int lane) {
     quad_max<1>(maxima);
 
     #pragma unroll
@@ -120,19 +115,6 @@ __device__ __forceinline__ void reduce_quads(
     }
 }
 
-// The remaining head groups are four lanes apart. Rotate by four and
-// merge the high panel into odd banks, then rotate by eight. Bit 3 is
-// redundant in the result so only lanes with that bit clear write scores.
-__device__ __forceinline__ float finish_q_first(float lo, float hi) {
-    asm volatile("s_nop 1\n\t"
-                 "v_max_f32_dpp %0, %0, %0 row_ror:4 row_mask:0xf bank_mask:0xf\n\t"
-                 "v_max_f32_dpp %0, %1, %1 row_ror:4 row_mask:0xf bank_mask:0xa\n"
-                 : "+&v"(lo) : "v"(hi));
-    asm volatile("s_nop 1\n\tv_max_f32_dpp %0, %0, %0 row_ror:8 row_mask:0xf bank_mask:0xf\n"
-                 : "+v"(lo));
-    return lo;
-}
-
 template<int ScaleDim, int Rows>
 __device__ __forceinline__ void score_edge_page(
     const Panel (&query)[Rows], const Panel (&keys)[kPanels], const PageScale<ScaleDim>& scale,
@@ -156,31 +138,17 @@ __device__ __forceinline__ void score_edge_page(
 template<int Rows>
 __device__ __forceinline__ void finish_k_first_pages(
     float (&values)[kWaves][kPanels], int lane, int base, float alpha, float* out) {
-    float other[kWaves][kPanels], picked[kWaves], opposite[kWaves];
-    #pragma unroll
-    for (int j = 0; j < kWaves; ++j) {
-        #pragma unroll
-        for (int t = 0; t < kPanels; ++t) {
-            const int bits = __builtin_amdgcn_ds_swizzle(__float_as_int(values[j][t]), 0x1f | (16 << 10));
-            other[j][t] = __int_as_float(bits);
-        }
-    }
-    #pragma unroll
-    for (int j = 0; j < kWaves; ++j) {
-        const float l = (lane & 16) ? values[j][1] : values[j][0];
-        const float r = (lane & 16) ? other[j][1] : other[j][0];
-        picked[j] = max2(l, r);
-    }
-    #pragma unroll
-    for (int j = 0; j < kWaves; ++j) {
-        const int bits = __builtin_amdgcn_ds_bpermute((lane ^ 32) * 4, __float_as_int(picked[j]));
-        opposite[j] = __int_as_float(bits);
-    }
-    #pragma unroll
-    for (int j = 0; j < kWaves; ++j) values[j][0] = max2(picked[j], opposite[j]);
+    reduce_head_groups(values, lane);
     if (lane < 32 && (lane & 3) < Rows) {
+        using Pair = float __attribute__((ext_vector_type(2)));
         #pragma unroll
-        for (int j = 0; j < kWaves; ++j) out[base + j * kBlocksPerPage] = values[j][0] * alpha;
+        for (int j = 0; j < kWaves; j += 2) {
+            Pair h = {values[j][0], values[j + 1][0]};
+            h *= alpha;
+            asm volatile("" :: "v"(h));
+            out[base + j * kBlocksPerPage] = h[0];
+            out[base + (j + 1) * kBlocksPerPage] = h[1];
+        }
     }
 }
 
@@ -208,9 +176,17 @@ __device__ __forceinline__ void finish_q_first_pages(
     // Resolve the four scale loads together before masking the writer lanes.
     asm volatile("" :: "v"(scales[0].block), "v"(scales[1].block), "v"(scales[2].block), "v"(scales[3].block));
     if ((lane & 8) == 0 && (lane & 3) < Rows) {
+        using Pair = float __attribute__((ext_vector_type(2)));
         #pragma unroll
-        for (int j = 0; j < N; ++j)
-            out[base + j * kBlocksPerPage] = restore_scale(values[j][0], scales[j].block) * alpha;
+        for (int j = 0; j < N; j += 2) {
+            const Pair h = {values[j][0], values[j + 1][0]};
+            const Pair scale = {scales[j].block, scales[j + 1].block};
+            Pair result = h * scale;
+            asm volatile("" :: "v"(result));
+            result *= alpha;
+            out[base + j * kBlocksPerPage] = result[0];
+            out[base + (j + 1) * kBlocksPerPage] = result[1];
+        }
     }
 }
 
@@ -249,6 +225,71 @@ __device__ __forceinline__ void mask_inactive_pages(
         for (int r = 0; r < Rows; ++r) {
             auto* dst = reinterpret_cast<float4*>(scores + int64_t(r) * stride);
             dst[vec] = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        }
+    }
+}
+
+// A short or cross-request D128 BM256 tile assigns each wave two
+// adjacent pairs in turn. A pair can share K only inside one request.
+__device__ __forceinline__ void score_paired_rows(
+    const ScoreParams& p, int row_start, int page_begin, int page_end, int8_t* lds, int slot) {
+    const int lane = threadIdx.x % kWaveSize;
+    const int wave = threadIdx.x / kWaveSize;
+    const int addr = static_cast<int>(reinterpret_cast<uintptr_t>(lds)) + slot;
+    #pragma unroll 1
+    for (int r = 0; r < 4; ) {
+        const int i = (r / 2 * kWaves + wave) * 2 + r % 2;
+        if (i >= p.total_q - row_start) break;
+        const int index = row_start + i;
+        const auto row = query_row(p, index);
+        const bool pair = (r & 1) == 0 && row.stop - index > 1;
+        const int live = 1 + int(pair);
+        r += live;
+        if (page_begin == 0 && lane < live)
+            p.visible_blocks[index + lane] = (row.position + lane) / kBlockTokens + 1;
+        float* out = p.score + int64_t(index) * p.score_stride;
+        const int last = (row.position + int(pair)) / kBlockTokens + 1 - p.local_blocks;
+        const auto active = clip_pages(page_begin, page_end, p.init_blocks, last);
+        if (!active.empty) {
+            const auto* q = p.q + int64_t(index) * kPanelBytes;
+            load_panel(lds, slot, q);
+            // A singleton repeats a valid Q in the unused panel. Its lanes never store.
+            load_panel(lds, slot + kPanelBytes, q + int(pair) * kPanelBytes);
+        }
+        if (pair) mask_inactive_pages<2>(out, p.score_stride, lane, page_begin, page_end, active);
+        else mask_inactive_pages<1>(out, p.score_stride, lane, page_begin, page_end, active);
+        if (active.empty) continue;
+
+        const int offset = pair ? (lane & 1) : 0;
+        const int upper = (row.position + offset) / kBlockTokens + 1 - p.local_blocks;
+        float* lane_out = out + int64_t(offset) * p.score_stride;
+        Panel query[2];
+        wait_vm();
+        read_page(addr, query[0], query[1]);
+        wait_ds();
+
+        // One lane per mapped page. Never touch forced-only or padding pages.
+        const int* table = p.pages.ids + int64_t(row.request) * p.pages.width;
+        #pragma unroll 1
+        for (int base = active.begin; base < active.end; base += kWaveSize) {
+            const int count = min(kWaveSize, active.end - base);
+            int ids = -1;
+            if (lane < count) {
+                ids = table[base + lane];
+                if (ids < 0 || ids >= p.pages.physical_pages) __builtin_trap();
+            }
+            #pragma unroll 1
+            for (int t = 0; t < count; ++t) {
+                const int id = __builtin_amdgcn_readlane(ids, t);
+                issue_page(lds, slot, p.k_cache, id);
+                const auto scale = center_scales(p, id, lane);
+                Panel keys[kPanels];
+                wait_vm();
+                read_page(addr, keys[0], keys[1]);
+                wait_ds();
+                score_page(query, keys, scale, lane, (base + t) * kBlocksPerPage,
+                           p.init_blocks, upper, p.alpha, lane_out, live);
+            }
         }
     }
 }
@@ -296,16 +337,23 @@ __device__ __forceinline__ void score_separate_rows(
 template<int BlockM, int ScaleDim>
 __global__ void stage1_prefill_fp8_gfx938(ScoreParams p) {
 #if defined(__gfx938__)
+    constexpr bool kD128Tile = BlockM == 256 && ScaleDim == 128;
     constexpr int kRows = BlockM / kQHeads;
     constexpr int kRowsPerWave = kRows / kWaves;
     static_assert(kRowsPerWave == 1 || kRowsPerWave == 2 || kRowsPerWave == 4);
     const int row_start = blockIdx.x * kRows;
     const int pages = p.score_stride / kBlocksPerPage;
     const int split = blockIdx.y;
-    const int pages_per_split = pages / gridDim.y;
-    const int extra = pages % gridDim.y;
-    const int page_begin = split * pages_per_split + min(split, extra);
-    const int page_end = page_begin + pages_per_split + (split < extra);
+    // BM256 is only selected for >= 4 pages per split. The score stride
+    // is padded to 32 blocks, so a group of four pages divides it exactly.
+    constexpr int kGroupPages = BlockM == 256 ? kWaves : 1;
+    const int groups = pages / kGroupPages;
+    const int per_split = groups / gridDim.y;
+    const int extra = groups % gridDim.y;
+    const int group_begin = split * per_split + min(split, extra);
+    const int group_end = group_begin + per_split + (split < extra);
+    const int page_begin = group_begin * kGroupPages;
+    const int page_end = group_end * kGroupPages;
     const int lane = threadIdx.x % kWaveSize;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWaveSize);
     const int slot = wave * kPageBytes;
@@ -313,7 +361,8 @@ __global__ void stage1_prefill_fp8_gfx938(ScoreParams p) {
     const int lds_base = static_cast<int>(reinterpret_cast<uintptr_t>(lds));
     const QueryRow first = query_row(p, row_start);
     if (first.stop - row_start < kRows) {
-        score_separate_rows<kRows, ScaleDim>(p, row_start, page_begin, page_end, lds, slot);
+        if constexpr (kD128Tile) score_paired_rows(p, row_start, page_begin, page_end, lds, slot);
+        else score_separate_rows<kRows, ScaleDim>(p, row_start, page_begin, page_end, lds, slot);
         return;
     }
 
@@ -388,15 +437,25 @@ __global__ void stage1_prefill_fp8_gfx938(ScoreParams p) {
             // Alternate VGPRs so the next LDS read overlaps the current page's MMAC.
             Panel keys[2][kPanels];
             read_page(lds_base, keys[0][0], keys[0][1]);
+            if constexpr (BlockM == 256) {
+                // Issue scale reads while the first page is in flight.
+                #pragma unroll
+                for (int j = 0; j < kWaves; ++j) {
+                    const int id = __builtin_amdgcn_readlane(ids, id_offset + j);
+                    scales[j] = prefill_scale<ScaleDim>(p, id, lane);
+                }
+            }
             #pragma unroll
             for (int j = 0; j < kWaves; ++j) {
-                const int id = __builtin_amdgcn_readlane(ids, id_offset + j);
-                scales[j] = prefill_scale<ScaleDim>(p, id, lane);
+                if constexpr (BlockM != 256) {
+                    const int id = __builtin_amdgcn_readlane(ids, id_offset + j);
+                    scales[j] = prefill_scale<ScaleDim>(p, id, lane);
+                }
                 wait_ds();
                 if (j == kWaves - 1) {
                     // All waves must finish their last LDS read before the next MLS.
                     asm volatile("s_barrier" ::: "memory");
-                    issue_page(lds, slot, p.k_cache, next);
+                    if constexpr (BlockM != 256) issue_page(lds, slot, p.k_cache, next);
                 } else {
                     auto& next_keys = keys[(j + 1) % 2];
                     read_page(lds_base + (j + 1) * kPageBytes, next_keys[0], next_keys[1]);
@@ -407,7 +466,18 @@ __global__ void stage1_prefill_fp8_gfx938(ScoreParams p) {
                     local_max<ScaleDim == 128>(query, keys[j % 2], scales[j], values[j], lane);
                 }
             }
-            if constexpr (kRowsPerWave == 4) reduce_quads(maxima, scales, values, lane);
+            if constexpr (BlockM == 256) {
+                // Consume all scale loads before issuing the next K tile.
+                // The DPP and cross-row reductions overlap that tile's MLS.
+                if constexpr (ScaleDim == 128) {
+                    restore_center_scales(maxima, scales);
+                } else {
+                    asm volatile("" :: "v"(scales[0].block), "v"(scales[1].block),
+                                       "v"(scales[2].block), "v"(scales[3].block) : "memory");
+                }
+                issue_page(lds, slot, p.k_cache, next);
+            }
+            if constexpr (kRowsPerWave == 4) reduce_quads(maxima, values, lane);
             if constexpr (ScaleDim == 128) {
                 finish_k_first_pages<kRowsPerWave>(values, lane, chunk * kBlocksPerPage, p.alpha, lane_out);
             } else {

@@ -134,6 +134,8 @@ def test_decode_graph_replays_live_lengths_and_page_table(gfx938, scale_dim):
 
 @pytest.mark.parametrize(("q_len", "width", "ragged"), [
     (1, 513, [0, 2, 1, 1]),
+    (1, 1025, [1, 0, 3, 0]),
+    (1, 2049, [0, 0, 1, 3]),
     (2, 1025, [0, 3, 1, 4]),
     (8, 1025, [0, 7, 12, 13]),
 ])
