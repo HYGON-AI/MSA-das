@@ -171,9 +171,23 @@ __forceinline__ __device__ T upd_dpp(const T& old, T x) {
     return dpp::upd_dpp_i<T, dpp_i, bank_mask>(old, x);
 }
 
-template <typename T>
-__forceinline__ __device__ T shfl_xor(T val, int stride) {
-    return __builtin_bit_cast(T, __shfl_xor(__builtin_bit_cast(int, val), stride));
+// On gfx938 xor-8 is one DPP rotation. Use ds_swizzle for the
+// remaining exchanges that fit inside each 32-lane half-wave.
+template<typename T, int Stride>
+__device__ __forceinline__ T exchange_lane(T value) {
+#if defined(__gfx938__)
+    if constexpr (Stride == 8) return dpp::mov_dpp_i<T, 0x128>(value);
+    if constexpr (Stride == 4 || Stride == 16) {
+        const int bits = __builtin_bit_cast(int, value);
+        return __builtin_bit_cast(T, __builtin_amdgcn_ds_swizzle(bits, 0x1f | (Stride << 10)));
+    }
+#endif
+    if constexpr (Stride <= 8) {
+        T other = upd_dpp<T, Stride, true>(value, value);
+        return upd_dpp<T, Stride, false>(other, value);
+    } else {
+        return __builtin_bit_cast(T, __shfl_xor(__builtin_bit_cast(int, value), Stride));
+    }
 }
 
 template <typename idxT, typename T>
@@ -211,7 +225,7 @@ sort_step(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
 }
 
 template <typename T, typename idxT, int stage, int stride>
-__forceinline__ __device__ typename std::enable_if<(stride > 2 && stride <= 8), void>::type
+__forceinline__ __device__ typename std::enable_if<(stride > 2), void>::type
 sort_step(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
     const int lane = threadIdx.x & (kWarpSize - 1);
     bool reverse = (lane >> stage) & 2;
@@ -219,34 +233,8 @@ sort_step(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
 
     const auto val = *val_arr;
     const auto idx = *idx_arr;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wuninitialized"
-    T other;
-    other = upd_dpp<T, stride, true>(other, val);
-    other = upd_dpp<T, stride, false>(other, val);
-    idxT other_idx;
-    other_idx = upd_dpp<idxT, stride, true>(other_idx, idx);
-    other_idx = upd_dpp<idxT, stride, false>(other_idx, idx);
-#pragma clang diagnostic pop
-
-    T selected_val = dpp::dev_med3_(val, other, get_guard<T>(reverse != is_second));
-    idxT selected_idx = select_idx(idx, other_idx, val, other, selected_val);
-
-    *val_arr = selected_val;
-    *idx_arr = selected_idx;
-}
-
-template <typename T, typename idxT, int stage, int stride>
-__forceinline__ __device__ typename std::enable_if<(stride > 8), void>::type
-sort_step(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
-    const int lane = threadIdx.x & (kWarpSize - 1);
-    bool reverse = (lane >> stage) & 2;
-    bool is_second = lane & stride;
-
-    const auto val = *val_arr;
-    const auto idx = *idx_arr;
-    T other = shfl_xor(val, stride);
-    idxT other_idx = shfl_xor(idx, stride);
+    T other = exchange_lane<T, stride>(val);
+    idxT other_idx = exchange_lane<idxT, stride>(idx);
 
     T selected_val = dpp::dev_med3_(val, other, get_guard<T>(reverse != is_second));
     idxT selected_idx = select_idx(idx, other_idx, val, other, selected_val);
@@ -274,40 +262,15 @@ merge_step(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
 }
 
 template <bool ascending, typename T, typename idxT, int stride>
-__forceinline__ __device__ typename std::enable_if<(stride > 2 && stride <= 8), void>::type
+__forceinline__ __device__ typename std::enable_if<(stride > 2), void>::type
 merge_step(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
     const int lane = threadIdx.x & (kWarpSize - 1);
     bool is_second = lane & stride;
     T& val = *val_arr;
     idxT& idx = *idx_arr;
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wuninitialized"
-    T other;
-    other = upd_dpp<T, stride, true>(other, val);
-    other = upd_dpp<T, stride, false>(other, val);
-    idxT other_idx;
-    other_idx = upd_dpp<idxT, stride, true>(other_idx, idx);
-    other_idx = upd_dpp<idxT, stride, false>(other_idx, idx);
-#pragma clang diagnostic pop
-
-    T selected_val = dpp::dev_med3_(val, other, get_guard<T>(ascending != is_second));
-    idxT selected_idx = select_idx(idx, other_idx, val, other, selected_val);
-
-    val = selected_val;
-    idx = selected_idx;
-}
-
-template <bool ascending, typename T, typename idxT, int stride>
-__forceinline__ __device__ typename std::enable_if<(stride > 8), void>::type
-merge_step(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
-    const int lane = threadIdx.x & (kWarpSize - 1);
-    bool is_second = lane & stride;
-    T& val = *val_arr;
-    idxT& idx = *idx_arr;
-
-    T other = shfl_xor(val, stride);
-    idxT other_idx = shfl_xor(idx, stride);
+    T other = exchange_lane<T, stride>(val);
+    idxT other_idx = exchange_lane<idxT, stride>(idx);
 
     T selected_val = dpp::dev_med3_(val, other, get_guard<T>(ascending != is_second));
     idxT selected_idx = select_idx(idx, other_idx, val, other, selected_val);
@@ -336,8 +299,8 @@ struct BitonicMerge<64, ascending, T, idxT> {
 
 template <bool ascending, typename T, typename idxT>
 struct BitonicSort<64, ascending, T, idxT> {
-    // Lanes 0..31 sort descending and 32..63 ascending before the merge.
-    __device__ static void sort_halves(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
+    // Four alternating 16-page runs.
+    __device__ static void sort_quarters(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
         sort_step<T, idxT, 0, 1>(val_arr, idx_arr);
 
         sort_step<T, idxT, 1, 2>(val_arr, idx_arr);
@@ -351,7 +314,11 @@ struct BitonicSort<64, ascending, T, idxT> {
         sort_step<T, idxT, 3, 4>(val_arr, idx_arr);
         sort_step<T, idxT, 3, 2>(val_arr, idx_arr);
         sort_step<T, idxT, 3, 1>(val_arr, idx_arr);
+    }
 
+    // Lanes 0..31 sort descending and 32..63 ascending before the merge.
+    __device__ static void sort_halves(T* __restrict__ val_arr, idxT* __restrict__ idx_arr) {
+        sort_quarters(val_arr, idx_arr);
         sort_step<T, idxT, 4, 16>(val_arr, idx_arr);
         sort_step<T, idxT, 4, 8>(val_arr, idx_arr);
         sort_step<T, idxT, 4, 4>(val_arr, idx_arr);

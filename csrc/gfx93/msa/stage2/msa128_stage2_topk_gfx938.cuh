@@ -92,11 +92,15 @@ __device__ __forceinline__ void write_id(Params p, int q, int h, int lane, int i
 // first two strides reduce lanes i, i+16, i+32, i+48 into lane i. A[i]
 // dominates the three later A entries and wins equalities, so only the
 // comparison with B[15-i] and the final four strides affect the first 16.
-__device__ __forceinline__ void merge16(float& score, int& id, float other, int other_id) {
+__device__ __forceinline__ void merge16(
+    float& score, int& id, float other, int other_id, bool last) {
     if (other > score) {
         score = other;
         id = other_id;
     }
+    // The final compare has fixed the winning set. write_id sorts by ID
+    // anyway. Retain the original score network for unordered comparisons.
+    if (last && !__any(isnan(score))) return;
     sorting::merge_step<false, float, int, 8>(&score, &id);
     sorting::merge_step<false, float, int, 4>(&score, &id);
     sorting::merge_step<false, float, int, 2>(&score, &id);
@@ -121,7 +125,7 @@ __device__ __forceinline__ void reduce_waves(
         }
         __syncthreads();
         if (wave < half && lane < kTopK)
-            merge16(score, id, tmp.values[wave][lane], tmp.ids[wave][lane]);
+            merge16(score, id, tmp.values[wave][lane], tmp.ids[wave][lane], half == 1);
         if (half > 1) __syncthreads();
     }
 }
@@ -155,9 +159,129 @@ __device__ __forceinline__ int legacy_id(
     return id;
 }
 
+// A wave processes four adjacent queries. Each 16-lane DPP row owns
+// four 16-page runs per 64-page chunk. Strides 16 and 32 exchange
+// registers in the same lane. The other strides stay inside a DPP row.
+struct Page {
+    float score;
+    int id;
+};
+
+template<bool Ascending>
+__device__ __forceinline__ void merge_run(Page& page) {
+    sorting::merge_step<Ascending, float, int, 8>(&page.score, &page.id);
+    sorting::merge_step<Ascending, float, int, 4>(&page.score, &page.id);
+    sorting::merge_step<Ascending, float, int, 2>(&page.score, &page.id);
+    sorting::merge_step<Ascending, float, int, 1>(&page.score, &page.id);
+}
+
+template<bool Ascending>
+__device__ __forceinline__ void sort_run(Page& page) {
+    sorting::sort_step<float, int, 0, 1>(&page.score, &page.id);
+    sorting::sort_step<float, int, 1, 2>(&page.score, &page.id);
+    sorting::sort_step<float, int, 1, 1>(&page.score, &page.id);
+    sorting::sort_step<float, int, 2, 4>(&page.score, &page.id);
+    sorting::sort_step<float, int, 2, 2>(&page.score, &page.id);
+    sorting::sort_step<float, int, 2, 1>(&page.score, &page.id);
+    merge_run<Ascending>(page);
+}
+
+// Use the same operand order, guard and ID selection as the original
+// network. Equal scores keep the ID local to each side of the exchange.
+template<bool Ascending>
+__device__ __forceinline__ Page select_page(Page a, Page b) {
+    const float score = dpp::dev_med3_(a.score, b.score, sorting::get_guard<float>(Ascending));
+    return {score, score == a.score ? a.id : b.id};
+}
+
+template<bool Ascending>
+__device__ __forceinline__ void sort_pair(Page& a, Page& b) {
+    sort_run<false>(a);
+    sort_run<true>(b);
+    const Page left = select_page<Ascending>(a, b);
+    b = select_page<!Ascending>(b, a);
+    a = left;
+    merge_run<Ascending>(a);
+    merge_run<Ascending>(b);
+}
+
+__device__ __forceinline__ Page chunk_top16(Page (&x)[4]) {
+    sort_pair<false>(x[0], x[1]);
+    sort_pair<true>(x[2], x[3]);
+    Page a = select_page<false>(x[0], x[2]);
+    Page b = select_page<false>(x[1], x[3]);
+    Page winner = select_page<false>(a, b);
+    merge_run<false>(winner);
+    return winner;
+}
+
+template<int Chunks>
+__global__ __launch_bounds__(kWarpSize) void grouped_small_kernel(Params p) {
+    constexpr int rows = kWarpSize / kTopK;
+    const int lane = threadIdx.x, col = lane % kTopK;
+    const int base = blockIdx.x * rows, h = blockIdx.y;
+    const int q = base + lane / kTopK;
+    p.transposed = false;
+    // Load consecutive Qs, then transpose into four independent DPP rows.
+    const ScoreRow input = p.row(h, min(base + lane % rows, p.Q - 1));
+    Page pages[Chunks][4];
+    #pragma unroll
+    for (int c = 0; c < Chunks; ++c) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int start = c * kWarpSize + j * kTopK;
+            pages[c][j] = {input.load(start + lane / rows, p.K), start + col};
+        }
+    }
+    bool tail = false, upper = false;
+    #pragma unroll
+    for (int c = 0; c < Chunks; ++c) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            Page& x = pages[c][j];
+            const float v = __shfl(x.score, col * rows + lane / kTopK);
+            x.score = input.force(x.id, v);
+            if (c != 0) tail |= x.score != -INFINITY;
+            else {
+                tail |= isnan(x.score);
+                if (j >= 2) upper |= x.score != -INFINITY;
+            }
+        }
+    }
+    Page winner;
+    // Check the actual scores, including forced pages. A masked suffix
+    // cannot displace a tied incumbent in the original strict merge.
+    if (!__any(tail)) {
+        if (!__any(upper)) {
+            Page a = pages[0][0], b = pages[0][1];
+            sort_run<false>(a);
+            sort_run<true>(b);
+            winner = select_page<false>(a, b);
+        } else {
+            winner = chunk_top16(pages[0]);
+        }
+    } else {
+        Page top[Chunks];
+        #pragma unroll
+        for (int c = 0; c < Chunks; ++c) top[c] = chunk_top16(pages[c]);
+        // Preserve the (0+2)+(1+3) merge order for four chunks.
+        #pragma unroll
+        for (int half = Chunks / 2; half > 0; half /= 2) {
+            #pragma unroll
+            for (int j = 0; j < half; ++j) {
+                const Page other = top[j + half];
+                merge16(top[j].score, top[j].id, dpp::mov_dpp_i<float, 0x140>(other.score),
+                        dpp::mov_dpp_i<int, 0x140>(other.id), half == 1);
+            }
+        }
+        winner = top[0];
+    }
+    if (q < p.Q) write_id(p, q, h, col, winner.id);
+}
+
 // For K <= 256 each original wave has at most one 64-page chunk.
 // Preserve the exact network and (0 + 2) + (1 + 3) merge order.
-template<int Waves>
+template<int Waves, bool CheckTail = false>
 __global__ __launch_bounds__(Waves * kWarpSize) void small_top16_kernel(Params p) {
     const int tid = threadIdx.x, lane = tid % kWarpSize;
     const int q = blockIdx.x, h = blockIdx.y;
@@ -168,10 +292,25 @@ __global__ __launch_bounds__(Waves * kWarpSize) void small_top16_kernel(Params p
     if constexpr (Waves == 1) {
         int next_id = tid + kWarpSize;
         float next = input.force(next_id, input.load(next_id, p.K));
+        if constexpr (CheckTail) {
+            // One wave can check the entire suffix before deciding which
+            // network to run. num_valid_pages is only a dispatch hint.
+            if (__all(next == -INFINITY && !isnan(score))) {
+                if (__all(lane < 32 || score == -INFINITY)) {
+                    sorting::BitonicSort<64, false, float, int>::sort_quarters(&score, &id);
+                } else {
+                    sorting::BitonicSort<64, false, float, int>::sort_halves(&score, &id);
+                    sorting::merge_step<false, float, int, 32>(&score, &id);
+                }
+                sorting::merge_step<false, float, int, 16>(&score, &id);
+                if (lane < kTopK) write_id(p, q, h, lane, id);
+                return;
+            }
+        }
         sorting::BitonicSort<64, false, float, int>::sort(&score, &id);
         sorting::BitonicSort<64, false, float, int>::sort(&next, &next_id);
         merge16(score, id, dpp::mov_dpp_i<float, 0x140>(next),
-                dpp::mov_dpp_i<int, 0x140>(next_id));
+                dpp::mov_dpp_i<int, 0x140>(next_id), true);
     } else {
         __shared__ MergeStorage<Waves> tmp;
         sorting::BitonicSort<64, false, float, int>::sort(&score, &id);
@@ -235,9 +374,11 @@ struct Candidates {
     int count;
 };
 
-template<int Rows, int Waves>
+template<int Rows, int Waves, bool TrackTies>
 struct SelectionStorage {
-    float high[Waves][kWarpSize + 1];
+    // Cooperative rows that track ties have no barrier after reading
+    // the maxima. Use separate storage for their per-wave hit masks.
+    float high[Rows == 1 && TrackTies ? 2 * Waves : Waves][kWarpSize + 1];
     Candidates rows[Rows];
     unsigned redo;
 };
@@ -248,23 +389,28 @@ struct SelectionStorage {
 // Keep every score >= that bound, including ties, without quantization.
 template<int Rows, int Items, bool TrackTies, int Waves>
 __device__ __forceinline__ void select_candidates(
-    Params p, int q, int h, int limit, SelectionStorage<Rows, Waves>& s) {
+    Params p, int q, int h, int limit, SelectionStorage<Rows, Waves, TrackTies>& s) {
     const int tid = threadIdx.x + threadIdx.y * kNumThreads;
     const int lane = tid % kWarpSize, wave = tid / kWarpSize;
     const int row = tid % Rows, first = tid / Rows;
     constexpr int step = Rows == 1 ? Waves * kWarpSize : kWarpSize;
     const ScoreRow input = p.row(h, min(q + row, p.Q - 1));
     float values[Items];
-    // Issue independent loads before applying either forced range. On
-    // long strided rows, use a compiler dependency every other load to
-    // limit outstanding reads. Transposed rows have unit stride.
-    const bool pace_loads = Rows == 8 ? p.Q > 4096
-                                      : (Items == 24 && p.Q >= 64 && !p.transposed);
+    // Keep independent reads in flight. Wide strided rows can saturate
+    // the memory queues, so limit reordering as the column stride grows.
+    int interval = 0;  // Zero permits unrestricted reordering.
+    if constexpr (Rows == 8) {
+        if (Items == 32 && p.Q >= 4096) interval = 1;
+        else if (p.Q > 4096) interval = 2;
+        else if (p.Q >= 3072) interval = 4;
+    } else if (Items == 24 && p.Q >= 64 && !p.transposed) {
+        interval = 2;
+    }
     #pragma unroll
     for (int j = 0; j < Items; ++j) {
         int i = first + step * j;
         values[j] = input.load(i, limit);
-        if (pace_loads && j % 2 == 0)
+        if (interval != 0 && (j & (interval - 1)) == 0)
             asm volatile("" : "+v"(values[j]) : : "memory");
     }
     float tail = -INFINITY;
@@ -276,7 +422,9 @@ __device__ __forceinline__ void select_candidates(
         nan |= isnan(values[j]);
     }
     float high = fmaxf(values[0], tail);
-    if (first < kTopK) s.rows[row].score[first] = values[0];
+    if constexpr (Rows > 1 || !TrackTies) {
+        if (first < kTopK) s.rows[row].score[first] = values[0];
+    }
     if (tid == 0) s.redo = 0;
     if (tid < Rows) s.rows[tid].count = 0;
     if constexpr (Rows == 1)
@@ -293,24 +441,37 @@ __device__ __forceinline__ void select_candidates(
     } else {
         high = s.high[wave][lane];
     }
-    if (wave < Rows) {
-        int unused = 0;
+    int unused = 0;
+    float cut;
+    if constexpr (Rows == 1 && TrackTies) {
+        // Each wave has the same maxima. For a short grid, duplicating
+        // the cutoff calculation avoids a block barrier and LDS round trip.
         sorting::BitonicSort<64, false, float, int>::sort(&high, &unused);
-        Candidates& pool = s.rows[wave];
-        // The initial 16 lanes already win when they all have the global
-        // maximum. Strict comparisons preserve their IDs, even for -inf.
-        float best = __shfl(high, 0);
-        if (__all(lane >= kTopK || pool.score[lane] == best)) {
-            // A NaN cut suppresses all reservations and marks this row as identity.
-            if (lane == 0) pool.cut = NAN;
-        } else if (lane == kTopK - 1) {
-            pool.cut = high;
+        cut = __shfl(high, kTopK - 1);
+        if (wave == 0) {
+            const float best = __shfl(high, 0);
+            const bool identity = __all(lane >= kTopK || values[0] == best);
+            if (lane == 0) s.rows[0].cut = identity ? NAN : cut;
         }
+    } else {
+        static_assert(Rows == 1 || Rows == Waves);
+        if (Rows == Waves || wave < Rows) {
+            sorting::BitonicSort<64, false, float, int>::sort(&high, &unused);
+            Candidates& target = s.rows[wave];
+            const float best = __shfl(high, 0);
+            // The first 16 IDs win if they all reach the global maximum.
+            // A NaN marker bypasses sorting for an identity row.
+            if (__all(lane >= kTopK || target.score[lane] == best)) {
+                if (lane == 0) target.cut = NAN;
+            } else if (lane == kTopK - 1) {
+                target.cut = high;
+            }
+        }
+        __syncthreads();
+        cut = s.rows[row].cut;
     }
-    __syncthreads();
     Candidates& pool = s.rows[row];
-    float cut = pool.cut;
-    // Reserve at most once per thread, even for a row of identical scores.
+    // Count candidates and preserve the legacy tie-break information.
     int count = 0;
     if constexpr (TrackTies) {
         constexpr int stride = step / kWarpSize;
@@ -320,25 +481,42 @@ __device__ __forceinline__ void select_candidates(
         for (int j = 0; j < Items; ++j)
             mask |= unsigned(values[j] >= cut) << (j * stride);
         count = __popc(mask);
-        // Reuse the maxima after the cutoff barrier. The upper two hits
-        // still count toward the pool, but are never visited by resolve_ties.
+        // The upper two bits still count toward the pool. They are
+        // outside the partitions examined by resolve_ties.
         if constexpr (Rows == 1) mask <<= wave;
         mask &= ~(kFirstAbove | kNeedsFullSort);
         if (values[0] > cut) mask |= first < kWarpSize ? kFirstAbove : kNeedsFullSort;
         if (nan || tail > cut) mask |= kNeedsFullSort;
         if constexpr (Rows == 1)
-            s.high[wave][lane] = __builtin_bit_cast(float, mask);
+            s.high[Waves + wave][lane] = __builtin_bit_cast(float, mask);
         else
             s.high[row][first] = __builtin_bit_cast(float, mask);
     } else {
         #pragma unroll
         for (int j = 0; j < Items; ++j) count += values[j] >= cut;
     }
-    if (count) {
-        int pos = atomicAdd(&pool.count, count);
+    int pos = 0;
+    if constexpr (Rows == 1 && Items == 5) {
+        // For five scores per lane, three ballots give both the wave
+        // count and each lane's exclusive prefix. Reserve once per wave.
+        int n = 0;
+        const unsigned long long prev = (1ull << lane) - 1;
+        #pragma unroll
+        for (int bit = 1; bit <= Items; bit *= 2) {
+            const unsigned long long live = __ballot(count & bit);
+            n += bit * __popcll(live);
+            pos += bit * __popcll(live & prev);
+        }
+        const int start = lane == 0 ? atomicAdd(&pool.count, n) : 0;
+        pos += __shfl(start, 0);
+    } else if (count) {
+        pos = atomicAdd(&pool.count, count);
+    }
+    // An overflowing pool is discarded in full by the tie path.
+    if (count && pos + count <= kWarpSize) {
         #pragma unroll
         for (int j = 0; j < Items; ++j) {
-            if (values[j] >= cut && pos < kWarpSize) {
+            if (values[j] >= cut) {
                 pool.score[pos] = values[j];
                 pool.id[pos] = first + step * j;
                 ++pos;
@@ -358,7 +536,7 @@ __global__ __launch_bounds__(Waves * kWarpSize) void select_top16_kernel(Params 
     const int tid = threadIdx.x + threadIdx.y * kNumThreads;
     const int lane = tid % kWarpSize, wave = tid / kWarpSize;
     __shared__ union {
-        SelectionStorage<Rows, Waves> selection;
+        SelectionStorage<Rows, Waves, track_ties> selection;
         MergeStorage<4> legacy[Waves / 4];
     } storage;
     auto& s = storage.selection;
@@ -394,11 +572,12 @@ __global__ __launch_bounds__(Waves * kWarpSize) void select_top16_kernel(Params 
         }
         if constexpr (track_ties) {
             if (ambiguous) {
-                unsigned mask = __builtin_bit_cast(unsigned, s.high[wave][lane]);
+                const int first_mask = Rows == 1 ? Waves : wave;
+                unsigned mask = __builtin_bit_cast(unsigned, s.high[first_mask][lane]);
                 if constexpr (Rows == 1) {
                     #pragma unroll
                     for (int w = 1; w < Waves; ++w)
-                        mask |= __builtin_bit_cast(unsigned, s.high[w][lane]);
+                        mask |= __builtin_bit_cast(unsigned, s.high[Waves + w][lane]);
                 }
                 if (resolve_ties(mask, p.K, lane, pool.id)) {
                     __syncwarp();

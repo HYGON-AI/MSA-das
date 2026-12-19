@@ -143,6 +143,28 @@ class LiveTopKTests(unittest.TestCase):
                 result = ids[offset::4]
                 self.assertTrue(torch.equal(result, expected.expand_as(result)), (k, q, offset))
 
+    def test_short_rows_match_legacy_with_mixed_tails(self):
+        # Adjacent queries can use different lengths. Include a partial
+        # group and both sides of the four-rows-per-wave dispatch.
+        for k in (128, 129, 256):
+            for q in (4, 127, 128, 129):
+                scores = torch.randint(-3, 4, (4, k, q), device="cuda").float()
+                pages = torch.tensor([32, 64, k, 0], device="cuda", dtype=torch.int32)
+                pages = pages[torch.arange(q, device="cuda") % 4]
+                ends = pages * 128
+                scores.masked_fill_(torch.arange(k, device="cuda")[:, None] >= pages, -torch.inf)
+                scores[:, 2, 2::4] = torch.nan
+                for valid, suffix in ((k, 0), (k, 3), (32, 0)):
+                    with self.subTest(k=k, q=q, valid=valid, suffix=suffix):
+                        opts = dict(num_valid_pages=valid, k_end=ends,
+                                    force_begin_blocks=2, force_end_blocks=suffix)
+                        # Overlap selects the original three-kernel path.
+                        copy = scores.clone()
+                        buf = copy.view(torch.int32).flatten()[:q * 4 * 16].view(q, 4, 16)
+                        expected = select(copy, output=buf, **opts)
+                        actual = select(scores, **opts)
+                        self.assertTrue(torch.equal(actual, expected))
+
     def test_overlapping_views(self):
         scores = torch.randn(4, 1152, 64, device="cuda")
         expected = select(scores)
@@ -164,7 +186,7 @@ class LiveTopKTests(unittest.TestCase):
                 select(scores, k_end=ends)
 
     def test_graph_updated_bounds_and_scores(self):
-        for k, q in ((8193, 8), (1152, 65), (1281, 257), (2049, 257)):
+        for k, q in ((128, 129), (256, 131), (8193, 8), (1152, 65), (1281, 257), (2049, 257)):
             with self.subTest(k=k, q=q):
                 self.check_graph(k, q)
 

@@ -192,17 +192,27 @@ void launch_transpose_force(const float* in,
 void launch_gfx938(msa128_stage2::gfx938::Params p, hipStream_t stream) {
     using namespace msa128_stage2::gfx938;
     const dim3 grid(p.Q, p.H);
-    // A 512-thread block uses two 256-thread groups for legacy tie resolution.
-    if (p.K <= 128) {
-        // Two waves reduce latency on a nearly empty device. With more
-        // rows, two independent 64-page sorts in one wave save the barrier.
-        if (p.Q * p.H < 128)
+    // Four queries per wave amortize the sorting network when the grid
+    // is large enough. Short grids need more independent waves instead.
+    const int64_t rows = static_cast<int64_t>(p.Q) * p.H;
+    if (p.K <= 256 && rows >= 512) {
+        const dim3 groups((p.Q + 3u) / 4, p.H);
+        if (p.K <= 128)
+            grouped_small_kernel<2><<<groups, 64, 0, stream>>>(p);
+        else
+            grouped_small_kernel<4><<<groups, 64, 0, stream>>>(p);
+    } else if (p.K <= 128) {
+        // Check short visible prefixes in a single wave. Otherwise use
+        // two waves to reduce latency on a nearly empty device.
+        if (p.nvp <= 64)
+            small_top16_kernel<1, true><<<grid, 64, 0, stream>>>(p);
+        else if (rows < 128)
             small_top16_kernel<2><<<grid, 128, 0, stream>>>(p);
         else
             small_top16_kernel<1><<<grid, 64, 0, stream>>>(p);
     } else if (p.K <= 256) {
         small_top16_kernel<4><<<grid, 256, 0, stream>>>(p);
-    } else if (p.K <= kMaxGroupedPages && p.Q * p.H >= 256) {
+    } else if (p.K <= kMaxGroupedPages && rows >= 256) {
         const dim3 groups((p.Q + 7) / 8, p.H), block(256, 2);
         if (p.K <= 768)
             select_top16_kernel<8, 12><<<groups, block, 0, stream>>>(p);
