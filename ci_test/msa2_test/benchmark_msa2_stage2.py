@@ -106,13 +106,14 @@ def main():
         raise SystemExit("select an available gfx938 device")
     device = torch.device("cuda", args.device)
     props = torch.cuda.get_device_properties(device)
-    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx938":
-        raise SystemExit(f"Stage2 benchmark requires gfx938, got {props.gcnArchName}")
+    arch = getattr(props, "gcnArchName", "unknown")
+    if arch.split(":")[0] != "gfx938":
+        raise SystemExit(f"Stage2 benchmark requires gfx938, got {arch}")
     use_local_msa()
     from msa import cuda
 
     source = f"stage1 D{args.scale_dim}" if args.source == "stage1" else args.source
-    print(f"{props.name} {props.gcnArchName} HIP {torch.version.hip}  {cuda.__file__}  source={source}",
+    print(f"{props.name} {arch} HIP {torch.version.hip}  {cuda.__file__}  source={source}",
           flush=True)
     with torch.cuda.device(device):
         records = benchmark(args, device)

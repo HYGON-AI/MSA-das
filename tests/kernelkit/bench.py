@@ -176,11 +176,7 @@ def bench_by_cuda_events(kernels: Union[List[Callable], Callable], num_warmups_e
             kernel()
             if i == 0:
                 # Ensure the first run is successful
-                try:
-                    torch.cuda.synchronize()
-                except Exception as e:
-                    print(f"Kernel {kernel.__name__} failed on warmup run {i}: {e}")
-                    return []
+                torch.cuda.synchronize()
 
     start_events = [[torch.cuda.Event(enable_timing=True) for _ in range(num_runs_each)] for _ in kernels]
     end_events = [[torch.cuda.Event(enable_timing=True) for _ in range(num_runs_each)] for _ in kernels]
