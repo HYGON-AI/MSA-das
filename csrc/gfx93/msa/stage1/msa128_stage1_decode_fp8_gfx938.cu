@@ -1,6 +1,6 @@
 // MSA Stage1 page-max, DECODE FP8 (e4m3) Q/K, gfx938 (MLS). MSA_STAGE1_DECODE_FP8_KERNEL=v1.
 //
-// BlockM = kFp8DecodeBlockM, kFp8DecodePages pages/CTA, four independent warps (one wave each).
+// BlockM = kFp8DecodeBlockM, adaptive pages/CTA, four independent warps (one wave each).
 // FP8 operands/column mapping match prefill compute_group<TilesM> in
 // msa128_stage1_prefill_fp8_gfx938.cu. Each wave stages 32 tokens x 128 bytes (two MLS loads)
 // in private LDS; Q staging reuses that memory before K. No block-wide barriers are needed.
@@ -32,21 +32,14 @@ constexpr int kDecodeFp8TilesM = kFp8DecodeBlockM / kMmaM;
 
 __device__ __forceinline__ void compute_decode_group(
     const union_vec16_fp8 (&q_reg)[kDecodeFp8TilesM][2],
-    int slot_addr,
+    const union_vec16_fp8 (&k_regs)[2][2],
     float (&head_max)[kDecodeFp8TilesM],
     const uint32_t (&bnd_reg)[kDecodeFp8TilesM],
     int col0, int kv_len, int lane) {
-    union_vec16_fp8 k_regs[2][2];  // [half][n]
-    DS_READ_MATRIX_64x16_B8(slot_addr,                  k_regs[0][0].i32x4, true)
-    DS_READ_MATRIX_64x16_B8(slot_addr + 1024,           k_regs[0][1].i32x4, true)
-    DS_READ_MATRIX_64x16_B8(slot_addr + kSlotBytes,        k_regs[1][0].i32x4, true)
-    DS_READ_MATRIX_64x16_B8(slot_addr + kSlotBytes + 1024, k_regs[1][1].i32x4, true)
-    flash::wait_lds_data_arrived<false>(0);
-
     vec4_fp32 C[2][kDecodeFp8TilesM];
     #pragma unroll
     for (int n = 0; n < 2; ++n) {
-    #pragma unroll
+        #pragma unroll
         for (int m = 0; m < kDecodeFp8TilesM; ++m) {
             C[n][m] = {0.0f, 0.0f, 0.0f, 0.0f};
         }
@@ -159,8 +152,9 @@ msa128_stage1_page_max_decode_fp8(
     }
     const int max_ke = static_cast<int>(max_boundary);
     const int visible_pages = (max_ke + kPageSize - 1) / kPageSize;
-    const int page_begin = page_group * kFp8DecodePages;
-    const int page_limit = page_begin + kFp8DecodePages;
+    const int pages_per_group = r[kMetaPagesPerGroup];
+    const int page_begin = page_group * pages_per_group;
+    const int page_limit = page_begin + pages_per_group;
     const int page_end = page_limit < visible_pages ? page_limit : visible_pages;
     if (page_begin >= page_end) return;
 
@@ -209,9 +203,7 @@ msa128_stage1_page_max_decode_fp8(
         float head_max[TilesM];
         #pragma unroll
         for (int m = 0; m < TilesM; ++m) head_max[m] = -std::numeric_limits<float>::infinity();
-        #pragma unroll 1
-        for (int chunk = 0; chunk < page_valid; chunk += kGroupTokens) {
-            if (page_base + chunk >= max_ke) break;
+        auto load_chunk = [&](int chunk) {
             const int left = page_valid - chunk;
             const int valid = left < kGroupTokens ? left : kGroupTokens;
             #pragma unroll
@@ -224,8 +216,22 @@ msa128_stage1_page_max_decode_fp8(
                 const int offset = __builtin_amdgcn_readfirstlane(wave_off + half * kSlotBytes);
                 inline_matrix_load_64x32_b8_lds_rearrange<0, 1>(smem, srsrc, offset, 0);
             }
+        };
+        const int visible = min(page_valid, max_ke - page_base);
+        load_chunk(0);
+        #pragma unroll 1
+        for (int chunk = 0; chunk < visible; chunk += kGroupTokens) {
             flash::wait_buffer_data_arrived<false>(0);
-            compute_decode_group(q_reg, lds_addr, head_max, bounds, page_base + chunk, kv_len, lane);
+            union_vec16_fp8 k_regs[2][2];  // [half][n]
+            DS_READ_MATRIX_64x16_B8(lds_addr,                  k_regs[0][0].i32x4, true)
+            DS_READ_MATRIX_64x16_B8(lds_addr + 1024,           k_regs[0][1].i32x4, true)
+            DS_READ_MATRIX_64x16_B8(lds_addr + kSlotBytes,        k_regs[1][0].i32x4, true)
+            DS_READ_MATRIX_64x16_B8(lds_addr + kSlotBytes + 1024, k_regs[1][1].i32x4, true)
+            flash::wait_lds_data_arrived<false>(0);
+            // All four DS reads have retired, so the next MLS can reuse
+            // the wave's private LDS while MMAC consumes the current VGPRs.
+            if (chunk + kGroupTokens < visible) load_chunk(chunk + kGroupTokens);
+            compute_decode_group(q_reg, k_regs, head_max, bounds, page_base + chunk, kv_len, lane);
         }
         #pragma unroll
         for (int m = 0; m < TilesM; ++m) {

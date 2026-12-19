@@ -110,57 +110,112 @@ __global__ void update_stage1_offsets(int* metadata, const int* offsets, int bat
     if (request < batch_size) metadata[request * kMetaStride + kMetaQoOff] = offsets[request];
 }
 
+int stage1_fill_blocks(int64_t vectors) {
+    return static_cast<int>(std::min<int64_t>(65535, (vectors + kNumThreads - 1) / kNumThreads));
+}
+
+// The score stride is padded to 128 pages. Block zero builds the work
+// plan while the remaining blocks initialize independent float4 slots.
+__device__ __forceinline__ void fill_stage1_scores(float* scores, int64_t vectors) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x - 1) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x - 1) * blockDim.x;
+    for (int64_t j = i; j < vectors; j += stride)
+        reinterpret_cast<float4*>(scores)[j] = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+}
+
+constexpr int kInlineRequests = 32;
+struct InlinePlan {
+    int values[kInlineRequests * (kMetaStride + 1) + 1];
+};
+
+__global__ void initialize_static_stage1(
+    float* scores, int64_t vectors, int* plan, InlinePlan input, int count) {
+    if (blockIdx.x != 0) {
+        fill_stage1_scores(scores, vectors);
+        return;
+    }
+    for (int i = threadIdx.x; i < count; i += blockDim.x)
+        plan[i] = input.values[i];
+}
+
 __global__ void prepare_stage1_bounded_metadata(
+    float* scores, int64_t vectors,
     const int* query_lengths, const int* kv_lengths, const int* query_offsets,
     int* metadata, int* work_prefix, int batch_size, int total_q, int kv_capacity,
     int64_t page_capacity, int max_kv_len, int query_group_size, int pages_per_group,
     int64_t query_offset, bool causal, bool paged, bool have_k_end) {
-    int64_t query_start = 0;
-    int64_t kv_start = 0;
-    int64_t page_start = 0;
-    int64_t work_count = 0;
-    work_prefix[0] = 0;
-    for (int request = 0; request < batch_size; ++request) {
-        const int query_length = query_lengths != nullptr ? query_lengths[request] : total_q;
-        const int kv_length = kv_lengths != nullptr ? kv_lengths[request] : kv_capacity;
-        if (query_length < 0 || kv_length < 0 || kv_length > max_kv_len ||
-            query_start + query_length > total_q ||
-            (!paged && kv_start + kv_length > kv_capacity)) {
+    if (blockIdx.x != 0) {
+        fill_stage1_scores(scores, vectors);
+        return;
+    }
+    // One wave scans 64 requests per iteration. The last lane carries
+    // each prefix across iterations, including empty requests.
+    if (threadIdx.x >= kWarpSize) return;
+    const int lane = threadIdx.x;
+    int64_t q_base = 0, k_base = 0, page_base = 0, work_base = 0;
+    if (lane == 0) work_prefix[0] = 0;
+    for (int base = 0; base < batch_size; base += kWarpSize) {
+        const int request = base + lane;
+        const bool valid = request < batch_size;
+        const int q = valid ? (query_lengths ? query_lengths[request] : total_q) : 0;
+        const int k = valid ? (kv_lengths ? kv_lengths[request] : kv_capacity) : 0;
+        if (__any(q < 0 || k < 0 || k > max_kv_len)) {
             __builtin_trap();
             return;
         }
-        const int pages = (kv_length + kPageSize - 1) / kPageSize;
-        const int query_tiles = static_cast<int>(
-            (static_cast<int64_t>(query_length) + query_group_size - 1) / query_group_size);
-        const int page_groups = (pages + pages_per_group - 1) / pages_per_group;
-        work_count += static_cast<int64_t>(query_tiles) * page_groups;
-        if ((paged && page_start + pages > page_capacity) ||
-            page_start + pages > std::numeric_limits<int>::max() ||
-            work_count > std::numeric_limits<int>::max()) {
+        const int pages = k > 0 ? (k - 1) / kPageSize + 1 : 0;
+        const int tiles = q > 0 ? (q - 1) / query_group_size + 1 : 0;
+        const int groups = (pages + pages_per_group - 1) / pages_per_group;
+        // Issue the four independent shuffles together at each step.
+        // A single request needs no scan, and short batches stop early.
+        int64_t q_end = q, k_end = k, page_end = pages;
+        int64_t work_end = static_cast<int64_t>(tiles) * groups;
+        #pragma unroll 1
+        for (int d = 1; d < min(kWarpSize, batch_size); d *= 2) {
+            const int64_t dq = __shfl_up(q_end, d, kWarpSize);
+            const int64_t dk = __shfl_up(k_end, d, kWarpSize);
+            const int64_t dp = __shfl_up(page_end, d, kWarpSize);
+            const int64_t dw = __shfl_up(work_end, d, kWarpSize);
+            if (lane >= d) {
+                q_end += dq;
+                k_end += dk;
+                page_end += dp;
+                work_end += dw;
+            }
+        }
+        q_end += q_base;
+        k_end += k_base;
+        page_end += page_base;
+        work_end += work_base;
+        if (__any(q_end > total_q || (!paged && k_end > kv_capacity) ||
+                  (paged && page_end > page_capacity) || page_end > std::numeric_limits<int>::max() ||
+                  work_end > std::numeric_limits<int>::max())) {
             __builtin_trap();
             return;
         }
-        int* row = metadata + request * kMetaStride;
-        for (int field = 0; field < kMetaStride; ++field) row[field] = 0;
-        row[kMetaQOff] = static_cast<int>(query_start);
-        row[kMetaQLen] = query_length;
-        row[kMetaKOff] = paged ? 0 : static_cast<int>(kv_start);
-        row[kMetaKvLen] = kv_length;
-        row[kMetaPageOff] = static_cast<int>(page_start);
-        row[kMetaNPages] = pages;
-        row[kMetaNQTiles] = query_tiles;
-        row[kMetaNPageGroups] = page_groups;
-        row[kMetaPagesPerGroup] = pages_per_group;
-        if (!have_k_end) {
-            const int default_offset = kv_length > query_length ? kv_length - query_length : 0;
-            row[kMetaQoOff] = query_offsets != nullptr ? query_offsets[request] :
-                (causal ? (query_offset >= 0 && batch_size == 1 ?
-                    static_cast<int>(query_offset) : default_offset) : kv_length);
+        if (valid) {
+            int* row = metadata + request * kMetaStride;
+            #pragma unroll
+            for (int i = kMetaPagesPerGroup + 1; i < kMetaStride; ++i) row[i] = 0;
+            row[kMetaQOff] = static_cast<int>(q_end - q);
+            row[kMetaQLen] = q;
+            row[kMetaKOff] = paged ? 0 : static_cast<int>(k_end - k);
+            row[kMetaKvLen] = k;
+            row[kMetaPageOff] = static_cast<int>(page_end - pages);
+            row[kMetaNPages] = pages;
+            row[kMetaNQTiles] = tiles;
+            row[kMetaNPageGroups] = groups;
+            row[kMetaPagesPerGroup] = pages_per_group;
+            const int default_offset = query_offset >= 0 && batch_size == 1
+                ? static_cast<int>(query_offset) : max(0, k - q);
+            row[kMetaQoOff] = have_k_end ? 0 :
+                (query_offsets ? query_offsets[request] : (causal ? default_offset : k));
+            work_prefix[request + 1] = static_cast<int>(work_end);
         }
-        query_start += query_length;
-        kv_start += kv_length;
-        page_start += pages;
-        work_prefix[request + 1] = static_cast<int>(work_count);
+        q_base = __shfl(q_end, kWarpSize - 1);
+        k_base = __shfl(k_end, kWarpSize - 1);
+        page_base = __shfl(page_end, kWarpSize - 1);
+        work_base = __shfl(work_end, kWarpSize - 1);
     }
 }
 
@@ -296,8 +351,7 @@ at::Tensor msa128_stage1_page_max(
                     "max_kv_len must cover the inferred K length");
         const int batch = static_cast<int>(batch_size);
         const int max_k_tiles = align_max_k_tiles(static_cast<int>(max_kv_len));
-        auto scores = torch::full({Hq, max_k_tiles, M},
-            -std::numeric_limits<float>::infinity(), q_c.options().dtype(at::kFloat));
+        auto scores = torch::empty({Hq, max_k_tiles, M}, q_c.options().dtype(at::kFloat));
         if (M == 0 || max_k_tiles == 0) return scores;
         at::Tensor query_lengths;
         at::Tensor kv_lengths;
@@ -316,7 +370,7 @@ at::Tensor msa128_stage1_page_max(
             // Lengths may live on the GPU here, so size the choice by the launch capacity.
             const int64_t cap_pages = (static_cast<int64_t>(max_kv_len) + kPageSize - 1) / kPageSize;
             const int64_t q_tiles = (static_cast<int64_t>(M) + query_group - 1) / query_group + batch - 1;
-            pages_per_group = stage1_choose_fp8_pages(num_cus, [&](int p) {
+            pages_per_group = stage1_choose_pages(sel, num_cus, [&](int p) {
                 return q_tiles * ((cap_pages + p - 1) / p) * Hkv;
             });
         }
@@ -325,7 +379,10 @@ at::Tensor msa128_stage1_page_max(
         const int64_t query_tiles = (static_cast<int64_t>(M) + query_group - 1) / query_group + batch - 1;
         const int64_t work_capacity = query_tiles * page_groups;
         TORCH_CHECK(work_capacity <= std::numeric_limits<int>::max(), "Stage1 work capacity exceeds int32");
-        prepare_stage1_bounded_metadata<<<1, 1, 0, stream>>>(
+        const int64_t vectors = scores.numel() / 4;
+        const int blocks = stage1_fill_blocks(vectors);
+        prepare_stage1_bounded_metadata<<<blocks + 1, kNumThreads, 0, stream>>>(
+            scores.data_ptr<float>(), vectors,
             query_lengths.defined() ? query_lengths.data_ptr<int>() : nullptr,
             kv_lengths.defined() ? kv_lengths.data_ptr<int>() : nullptr,
             query_offsets.defined() ? query_offsets.data_ptr<int>() : nullptr,
@@ -388,10 +445,7 @@ at::Tensor msa128_stage1_page_max(
         max_kv = std::max(max_kv, n);
     }
     const int max_k_tiles = align_max_k_tiles(max_kv);
-    auto scores = torch::full(
-        {Hq, max_k_tiles, M},
-        -std::numeric_limits<float>::infinity(),
-        q_c.options().dtype(at::kFloat));
+    auto scores = torch::empty({Hq, max_k_tiles, M}, q_c.options().dtype(at::kFloat));
     if (M == 0 || max_k_tiles == 0) {
         return scores;
     }
@@ -424,7 +478,7 @@ at::Tensor msa128_stage1_page_max(
     const int* qo_off_p = qo_off.data_ptr<int>();
 
     if (sel.auto_pages) {
-        pages_per_group = stage1_choose_fp8_pages(num_cus, [&](int p) {
+        pages_per_group = stage1_choose_pages(sel, num_cus, [&](int p) {
             int64_t ctas = 0;
             for (int b = 0; b < B; ++b) {
                 const int64_t tiles = (qo_lens[b] + query_group - 1) / query_group;
@@ -490,7 +544,25 @@ at::Tensor msa128_stage1_page_max(
     at::Tensor work_gpu;
     int* meta_ptr;
     const int* work_ptr;
-    if (use_cached_prefill_metadata) {
+    const int64_t vectors = scores.numel() / 4;
+    const int blocks = stage1_fill_blocks(vectors);
+    const bool inline_plan = B <= kInlineRequests && !use_cached_prefill_metadata;
+    if (!inline_plan) scores.fill_(-std::numeric_limits<float>::infinity());
+    if (inline_plan) {
+        // Pass CPU-known lengths by value, including during Graph capture.
+        InlinePlan plan{};
+        const int entries = B * kMetaStride;
+        const int count = entries + B + 1;
+        std::copy_n(mp, entries, plan.values);
+        std::copy_n(wp, B + 1, plan.values + entries);
+        meta_gpu = torch::empty({count}, q_c.options().dtype(at::kInt));
+        meta_ptr = meta_gpu.data_ptr<int>();
+        work_ptr = meta_ptr + entries;
+        initialize_static_stage1<<<blocks + 1, kNumThreads, 0, stream>>>(
+            scores.data_ptr<float>(), vectors, meta_ptr, plan, count);
+        const auto error = hipGetLastError();
+        TORCH_CHECK(error == hipSuccess, "Stage1 plan initialization failed: ", hipGetErrorString(error));
+    } else if (use_cached_prefill_metadata) {
         meta_gpu = upload_stage1_prefill_metadata(meta_cpu, work_cpu, q.device(), stream);
         meta_ptr = meta_gpu.data_ptr<int>();
         work_ptr = meta_ptr + meta_cpu.numel();
