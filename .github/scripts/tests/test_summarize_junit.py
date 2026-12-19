@@ -48,9 +48,12 @@ class SummarizeJunitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             summary = root / "summary.md"
+            summary.write_text("existing summary\n", encoding="utf-8")
             rc = SUMMARIZE.main(["--title", "EmptyRun", "--report-dir", str(root), "--summary-file", str(summary)])
             self.assertEqual(rc, 0)
-            self.assertIn("### Test Summary: EmptyRun", summary.read_text(encoding="utf-8"))
+            content = summary.read_text(encoding="utf-8")
+            self.assertTrue(content.startswith("existing summary\n"))
+            self.assertIn("### Test Summary: EmptyRun", content)
 
 
 if __name__ == "__main__":
