@@ -91,7 +91,7 @@ python3 ci_test/run_accuracy.py --only test_msa2_stage2.py
 
 两个入口都支持 `--list`、`--suite msa|msa2|all` 和 `--only 文件名`。性能 CSV 默认保存在当前目录的 `out/ci_test/msa/` 和 `out/ci_test/msa2/`，可用 `--output-dir` 指定其他输出目录。部分 MSA 性能脚本会先做精度校验。MSA2 使用 D128，Stage2 分别测 Prefill 和 Decode，Stage3 使用真实选块和自动分片。性能回退阈值由 CI 按同一设备和输入形状的基线配置。
 
-仓库内的 CI 用例通过相对软链接复用 `tests/` 中的实现。单独交付时用以下命令打包，ZIP 会包含实际脚本及公共依赖。解压后可在包含 `ci_test/` 的目录运行上述命令。
+`ci_test/` 包含测试脚本和公共依赖的独立副本。更新 `tests/` 中的相关脚本或依赖时，请同步更新 `ci_test/` 中的副本。单独交付时用以下命令打包，解压后可在包含 `ci_test/` 的目录运行上述命令。
 
 ```bash
 mkdir -p out

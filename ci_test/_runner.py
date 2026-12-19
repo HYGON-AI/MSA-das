@@ -86,7 +86,7 @@ def run(mode, msa, msa2):
                 env["MSA_STAGE1_FP8_KERNEL"] = "v8"
 
         # Legacy scripts write CSV next to __file__, even in some accuracy runs.
-        # Resolve the source links in a private tree to isolate parallel CI jobs.
+        # Run each suite in a private directory to isolate parallel CI jobs.
         with tempfile.TemporaryDirectory(prefix="msa-ci-") as tmp:
             work = Path(tmp) / "tests" / f"{suite}_test"
             if suite == "msa2":
