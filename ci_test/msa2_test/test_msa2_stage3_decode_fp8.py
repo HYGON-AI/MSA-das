@@ -187,6 +187,55 @@ def test_decode_graph_replay(gfx938, splits):
         assert torch.count_nonzero(output).item() == 0 and torch.isneginf(lse).all().item()
 
 
+def test_decode_graph_ragged_full_topk(gfx938):
+    from msa import msa2_stage3_attention_fp8
+
+    # R == B throughout replay, even when one request owns both queries.
+    gen = torch.Generator().manual_seed(938)
+    q = torch.randn((2, 128, 256), generator=gen).to(FP8)
+    kv = [torch.randn((2048, 256), generator=gen).to(FP8).float() for _ in range(2)]
+    cache, pages = paged_kv(kv, gfx938, gen)
+    ids = torch.arange(128, dtype=torch.int32).repeat(2, 1)
+    counts = device_int([128, 128], gfx938)
+    cu = offsets([1, 1], gfx938)
+    seq = device_int([2048, 2048], gfx938)
+    scales = (1.0, 1.0, 0.5, 128.0, 1 / 16)
+    qs, ks, vs, ps = scale_tensors(scales[:4], gfx938)
+    args = (q.to(gfx938), cache, ids.to(gfx938), counts, cu, seq, qs, ks, vs)
+    partial_o = torch.empty((2, 8, 128, 192), device=gfx938)
+    partial_lse = torch.empty((2, 8, 128), device=gfx938)
+
+    def launch():
+        return msa2_stage3_attention_fp8(
+            *args, p_scale=ps, page_table=pages, return_lse=True, num_splits=8,
+            partial_o=partial_o, partial_lse=partial_lse,
+        )
+
+    with torch.cuda.device(gfx938):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            launch()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            actual = launch()
+        # Switch between aligned Top128, a causal tail, and a short ID list.
+        for lengths, seq_lens, valid in (
+            ([1, 1], [2048, 2048], [128, 128]),
+            ([0, 2], [0, 2048], [128, 128]),
+            ([1, 1], [2048, 2032], [128, 127]),
+        ):
+            cu.copy_(offsets(lengths, gfx938))
+            seq.copy_(device_int(seq_lens, gfx938))
+            counts.copy_(device_int(valid, gfx938))
+            graph.replay()
+            expected = reference_attention(q.float(), kv, ids, valid, lengths, seq_lens, scales, 8)
+            check_result(actual, *expected)
+            torch.testing.assert_close(partial_o.cpu(), expected[0], rtol=0.02, atol=0.012)
+            torch.testing.assert_close(partial_lse.cpu(), expected[1], rtol=2e-6, atol=2e-4)
+
+
 @pytest.mark.parametrize("splits", [1, 2, 4, 8])
 def test_combine_fp8_partial_extremes(gfx938, splits):
     from msa import msa2_stage3_combine_fp8

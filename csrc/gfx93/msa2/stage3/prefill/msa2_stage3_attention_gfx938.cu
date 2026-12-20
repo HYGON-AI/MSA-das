@@ -53,6 +53,15 @@ struct Block {
 
 __device__ __forceinline__ Row query_row(const AttentionParams& p, int row) {
     const int valid = p.lengths[row];
+    // Validate the one-query mapping on device. Equal row and batch
+    // counts can also describe a ragged batch with empty requests.
+    if (p.rows == p.batch && !p.kv_indptr) {
+        const int a = p.cu_q[row], b = p.cu_q[row + 1];
+        const int len = p.seq_lens[row];
+        if (valid <= 0 || valid > kTopK) return {0, -1, 0, 0};
+        if (a == row && b == row + 1 && len > 0)
+            return {row, len - 1, valid, 0};
+    }
     if (valid <= 0 || valid > kTopK) return {0, -1, 0, 0};
     int request = 0;
     int end = p.batch;
@@ -78,7 +87,7 @@ __device__ __forceinline__ Row query_row(const AttentionParams& p, int row) {
 }
 
 // Return the base offset in uint64_t units and the unmasked token count.
-// BM128 prefill resolves both page IDs before entering this helper.
+// Split kernels and BM128 prefill resolve page IDs before entering this helper.
 template<bool Preloaded = false>
 __device__ __forceinline__ Block resolve_block(
     const AttentionParams& p, const Row& row, const int* indices, int slot, int id = -1, int page = -1) {
@@ -168,13 +177,20 @@ __device__ __forceinline__ int tile_index(int step, int steps, bool tail_first) 
 template<bool Split, bool Paired>
 __device__ __forceinline__ BlockMap resolve_blocks(
     const AttentionParams& p, const Row& row, const int* indices, int lane,
-    int begin, int end, int steps, bool tail_first) {
+    int begin, int end, int steps, bool tail_first, int forecast) {
     if constexpr (Split) {
         // The longest split contains eight N128 tiles. Resolve only this
         // split, in traversal order, including a possible tail at step 0.
         const int step = begin + lane / kBlocksPerTile;
         const int slot = tile_index(step, steps, tail_first) * kBlocksPerTile + lane % kBlocksPerTile;
-        const Block b = step < end ? resolve_block(p, row, indices, slot) : Block{0, 0};
+        const int id = row.length == kTopK && !tail_first ? forecast :
+                        (step < end && slot < row.length ? indices[slot] : -1);
+        int page = -1;
+        if (p.page_table) {
+            const uint32_t logical = static_cast<uint32_t>(id) / kBlocksPerPage;
+            if (logical < p.page_width) page = p.page_table[row.request * p.page_width + logical];
+        }
+        const Block b = step < end ? resolve_block<true>(p, row, indices, slot, id, page) : Block{0, 0};
         const uint64_t full = __ballot(b.count == kBlockTokens);
         return {b, b, full, full};
     } else if constexpr (Paired) {
@@ -280,18 +296,12 @@ __device__ __forceinline__ void load_pair(
     }
 }
 
-template<bool Paired>
 __device__ __forceinline__ void load_block(const uint64_t* src, int count, Panel* tile, int n, int lane) {
     Panel* dst = tile + block_slot(n);
-    if constexpr (Paired) {
-        load_pair<false>(src, count, dst, dst + 4, lane);
-    } else {
-        load_panels<2>(src, count, 0, dst, lane);
-        load_panels<2>(src, count, 2, dst + 4, lane);
-    }
+    load_pair<false>(src, count, dst, dst + 4, lane);
 }
 
-// Q and the BM64/split KV path read all four panels of an N16 block.
+// BM128 Q and single-split BM64 K read all four panels of an N16 block.
 __device__ __forceinline__ void read_full_k(const Panel* src, Words (&data)[kPanels]) {
     const auto addr = mls_address(src);
     // A full N16 block skips the adjacent block at slots 2 and 3.
@@ -325,8 +335,7 @@ using Scores = Accum[HeadGroups][kBlocksPerTile];
 template<bool Compact, int HeadGroups>
 __device__ __forceinline__ void load_query(
     const uint64_t* q, Panel* tile, int wave, int lane, Query<HeadGroups>& query) {
-    // Each wave borrows only its own K slots. BM64 still uses a stride of
-    // two blocks, otherwise the next K load could overwrite another wave's Q.
+    // Each BM128 wave borrows only its own K slots for Q.
     // In the compact layout the two Q groups reuse the same slots in turn.
     constexpr int parallel = Compact ? 1 : HeadGroups;
     const int first_block = Compact ? wave : 2 * wave;
@@ -335,8 +344,8 @@ __device__ __forceinline__ void load_query(
         #pragma unroll
         for (int i = 0; i < parallel; ++i) {
             const int head = (wave * HeadGroups + base + i) * kMmacM;
-            // Compact loads one N16 at a time. Share its descriptor across both halves.
-            load_block<Compact>(q + head * (kQkDim / kPack), kMmacM, tile, first_block + i, lane);
+            // Share the N16 descriptor across both halves.
+            load_block(q + head * (kQkDim / kPack), kMmacM, tile, first_block + i, lane);
         }
         asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
         #pragma unroll
@@ -406,7 +415,7 @@ __device__ __forceinline__ void accumulate_qk(
     }
 }
 
-// BM128 single split keeps m0 at the tile base for both K and V. Issue
+// BM128 and multi-split kernels keep m0 at the tile base for K and V. Issue
 // one group ahead of the MMACs. Bound the live VGPRs with compiler-only
 // scheduling barriers and let AICC track the individual LDS dependencies.
 template<auto Plan, int I, int Count, int HeadGroups>
@@ -431,7 +440,7 @@ __device__ __forceinline__ void qk_prefill(
     qk_step<Plan, 0>(tile, query, scores, regs);
 }
 
-// BM64 and split kernels read one full N16 per step with explicit waits.
+// Single-split BM64 reads one full N16 per step with explicit waits.
 template<int Steps, int HeadGroups>
 __device__ __forceinline__ void qk_full(
     const Panel* tile, const Query<HeadGroups>& query, Scores<HeadGroups>& scores, const KSpan (&spans)[Steps]) {
@@ -480,7 +489,8 @@ __device__ __forceinline__ float score_max(const Accum (&scores)[kBlocksPerTile]
 __device__ __forceinline__ Accum head_scales(float scale, int first) {
     Accum factors;
     #pragma unroll
-    for (int j = 0; j < 4; ++j) factors[j] = __shfl(scale, first + j, kWave);
+    for (int j = 0; j < 4; ++j)
+        factors[j] = __uint_as_float(__builtin_amdgcn_ds_bpermute((first + j) * 4, __float_as_uint(scale)));
     return factors;
 }
 
@@ -542,17 +552,6 @@ __device__ __forceinline__ VPair read_v_pair(const Panel* lo, const Panel* hi) {
 }
 
 constexpr int kVSlots[kValuePanels] = {1, 4, 5};
-
-// BM64 and split kernels use the full tile and let AICC schedule each pair.
-__device__ __forceinline__ void read_v(const Panel* tile, int group, Words (&v)[kValuePairs]) {
-    #pragma unroll
-    for (int d = 0; d < kValuePanels; ++d) {
-        const int first = group * 8 + kVSlots[d];
-        const auto data = read_v_pair(tile + first, tile + first + 2);
-        v[2 * d] = data.lo;
-        v[2 * d + 1] = data.hi;
-    }
-}
 
 // AICC needs immediate offsets before unrolling. Keep m0 at the tile
 // base for the entire group, including compact slots reused by phase 2.
@@ -682,22 +681,35 @@ __global__ __launch_bounds__(256, 1) void attention_kernel(AttentionParams p) {
     static_assert(HeadGroups == 1 || HeadGroups == 2);
     static_assert(!Compact || (!Split && HeadGroups == 2));
     constexpr bool half_heads = HeadGroups == 1;
-    constexpr bool prefetch_v = half_heads && !Split;
-    // Pair the two ID/page queries and the two MLS instructions per KV block.
+    // BM128 single-split rows resolve both halves of the ID table together.
     constexpr bool paired = !half_heads && !Split;
-    const int row = blockIdx.x;
-    const int split = blockIdx.y;
+    // Visit the longer causal rows first when a prefill spans many CTAs.
+    const int row = Split ? blockIdx.y : p.rows - 1 - blockIdx.x;
+    const int split = Split ? blockIdx.x / (half_heads ? 2 : 1) : 0;
     const int lane = threadIdx.x % kWave;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
     const int octet = lane / kMmacM;
-    const int first_head = half_heads ? blockIdx.z * (kHeads / 2) : 0;
+    const int first_head = half_heads ? (Split ? blockIdx.x % 2 : blockIdx.z) * (kHeads / 2) : 0;
     const int head_base = first_head + wave * HeadGroups * kMmacM + lane % kMmacM;
     __shared__ Panel tile[Compact ? 20 : kBlocksPerTile * kPanels];
 
+    const int* ids = p.indices + static_cast<int64_t>(row) * kTopK;
+    // Overlap the common full-row ID fetch with Q and the row metadata.
+    // Inactive lanes wrap inside the 128-slot row and never contribute.
+    const int shift = Split ? __builtin_ctz(p.splits) : 0;
+    const int slot = ((kTopK * split) >> shift) + lane;
+    const int forecast = Split ? ids[slot & (kTopK - 1)] : -1;
+    Query<HeadGroups> query;
+    const auto* q = p.q + (static_cast<int64_t>(row) * kHeads + first_head) * (kQkDim / kPack);
+    if constexpr (half_heads) {
+        // Each BM64 wave reads its 16 heads directly in MMAC fragment order.
+        const int head = wave * kMmacM + lane % kMmacM;
+        #pragma unroll
+        for (int d = 0; d < kQFragments; ++d)
+            query[0][d] = __builtin_bit_cast(Fragment, q[head * (kQkDim / kPack) + 4 * d + octet]);
+    }
     const Row r = query_row(p, row);
     const int steps = (r.length + kBlocksPerTile - 1) / kBlocksPerTile;
-    // The host validates that the split count is a power of two.
-    const int shift = Split ? __builtin_ctz(p.splits) : 0;
     const int begin = Split ? (steps * split) >> shift : 0;
     const int end = Split ? (steps * (split + 1)) >> shift : steps;
     const bool tail_first = (r.length % kBlocksPerTile != 0) || (r.position % kBlockTokens != kBlockTokens - 1);
@@ -706,18 +718,15 @@ __global__ __launch_bounds__(256, 1) void attention_kernel(AttentionParams p) {
     const float p_scale = p.p_scale ? *p.p_scale : 1.0f;
     const float out_scale = p_scale == 0.0f ? 0.0f : *p.v_scale / p_scale;
 
-    Query<HeadGroups> query;
     Accum numerator[HeadGroups][kVFragments]{};
     float maximum[HeadGroups];
     #pragma unroll
     for (int m = 0; m < HeadGroups; ++m) maximum[m] = -INFINITY;
     float denominator[HeadGroups]{};
     if (begin < end) {
-        const int* indices = p.indices + static_cast<int64_t>(row) * kTopK;
         const BlockMap blocks = resolve_blocks<Split, paired>(
-            p, r, indices, lane, begin, end, steps, tail_first);
-        const auto* q = p.q + (static_cast<int64_t>(row) * kHeads + first_head) * (kQkDim / kPack);
-        load_query<Compact>(q, tile, wave, lane, query);
+            p, r, ids, lane, begin, end, steps, tail_first, forecast);
+        if constexpr (!half_heads) load_query<Compact>(q, tile, wave, lane, query);
 
         // Overlap the last N64 of PV with the next MLS.
         // Empty tiles leave the pending groups live until a load or drain.
@@ -733,11 +742,11 @@ __global__ __launch_bounds__(256, 1) void attention_kernel(AttentionParams p) {
             const int b = Compact ? wave + 4 : 2 * wave + 1;
             const Block lo_block = blocks.get(first, a, full);
             const Block hi_block = blocks.get(first, b, full);
-            load_block<paired>(p.kv + lo_block.base, lo_block.count, tile, a, lane);
+            load_block(p.kv + lo_block.base, lo_block.count, tile, a, lane);
             if constexpr (Compact)
                 load_panels<1>(p.kv + hi_block.base, hi_block.count, 0, tile + 16 + wave, lane);
             else
-                load_block<paired>(p.kv + hi_block.base, hi_block.count, tile, b, lane);
+                load_block(p.kv + hi_block.base, hi_block.count, tile, b, lane);
 
             if (have_pending) {
                 accumulate_pv<Split, paired>(pending[0], numerator);
@@ -781,13 +790,8 @@ __global__ __launch_bounds__(256, 1) void attention_kernel(AttentionParams p) {
                     {0, 0, 0, 4}, {2, 1, 0, 4}, {8, 2, 0, 4}, {10, 3, 0, 4},
                     {16, 4, 0, 4}, {18, 5, 0, 4}, {24, 6, 0, 4}, {26, 7, 0, 4},
                 }};
-                if constexpr (paired) qk_prefill<4, all>(tile, query, scores);
+                if constexpr (paired || Split) qk_prefill<4, all>(tile, query, scores);
                 else qk_full(tile, query, scores, all.spans);
-            }
-            if constexpr (prefetch_v) {
-                // A single head group has register space to overlap V with softmax.
-                #pragma unroll
-                for (int g = 0; g < 2; ++g) read_v(tile, g, early[g].v);
             }
             if (!full) mask_scores(blocks, first, octet, scores);
             // Quantize P once per N128, including the tail.
@@ -801,27 +805,19 @@ __global__ __launch_bounds__(256, 1) void attention_kernel(AttentionParams p) {
                                maximum[m], denominator[m], prob[m]);
 
             #pragma unroll
-            for (int g = 0; g < 2; ++g) {
-                #pragma unroll
-                for (int m = 0; m < HeadGroups; ++m) early[g].p[m] = prob[m][g];
-                if constexpr (paired) {
-                    if (g == 0) read_v_group<Compact, 0>(tile, early[0].v);
-                    else read_v_group<Compact, 1>(tile, early[1].v);
-                } else if constexpr (!prefetch_v) {
-                    read_v(tile, g, early[g].v);
-                }
-                accumulate_pv<Split, false, Compact>(early[g], numerator);
+            for (int m = 0; m < HeadGroups; ++m) {
+                early[0].p[m] = prob[m][0];
+                early[1].p[m] = prob[m][1];
+                pending[0].p[m] = prob[m][2];
+                pending[1].p[m] = prob[m][3];
             }
-            if constexpr (paired) {
-                read_v_group<Compact, 2>(tile, pending[0].v);
-                read_v_group<Compact, 3>(tile, pending[1].v);
-            }
-            #pragma unroll
-            for (int g = 0; g < 2; ++g) {
-                if constexpr (!paired) read_v(tile, g + 2, pending[g].v);
-                #pragma unroll
-                for (int m = 0; m < HeadGroups; ++m) pending[g].p[m] = prob[m][g + 2];
-            }
+            read_v_group<Compact, 0>(tile, early[0].v);
+            if constexpr (Split || Compact) read_v_group<Compact, 1>(tile, early[1].v);
+            accumulate_pv<Split, false, Compact>(early[0], numerator);
+            if constexpr (!Split && !Compact) read_v_group<false, 1>(tile, early[1].v);
+            accumulate_pv<Split, false, Compact>(early[1], numerator);
+            read_v_group<Compact, 2>(tile, pending[0].v);
+            read_v_group<Compact, 3>(tile, pending[1].v);
             have_pending = true;
             __syncthreads();  // All waves have consumed the old LDS contents.
         }
@@ -848,7 +844,8 @@ void launch_attention(const AttentionParams& params, int compute_units, hipStrea
     // second CTA per CU. Shorter splits benefit from both resident CTAs.
     const int half_head_limit = compute_units / (params.splits == 1 ? 2 : params.splits);
     const bool half_heads = params.rows <= half_head_limit;
-    const dim3 grid(params.rows, params.splits, half_heads ? 2 : 1);
+    const dim3 grid = params.splits > 1 ?
+        dim3(params.splits * (half_heads ? 2 : 1), params.rows) : dim3(params.rows, 1, half_heads ? 2 : 1);
     if (params.splits > 1) {
         if (half_heads)
             attention_kernel<true, false, 1><<<grid, 256, 0, stream>>>(params);
