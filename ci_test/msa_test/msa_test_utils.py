@@ -1,11 +1,18 @@
-"""Architecture checks for standalone MSA tests."""
+"""Shared setup and architecture checks for standalone MSA tests."""
 
-# Keep standalone scripts able to import MSA and shared test helpers.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[0]),
-                  str(_Path(__file__).resolve().parents[1])]
+import sys
+from pathlib import Path
 
+
+def setup_test_paths():
+    """Find shared helpers and the in-tree MSA package when running from a checkout."""
+    directory = Path(__file__).resolve().parent
+    root = directory.parent.parent
+    paths = [directory, directory.parent]
+    # The standalone CI runner copies only the tests and selects MSA via PYTHONPATH.
+    if (root / "msa" / "__init__.py").is_file():
+        paths.append(root)
+    sys.path[:0] = [str(path) for path in paths if str(path) not in sys.path]
 
 
 def msa_gfx938_available(device=0):

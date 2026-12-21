@@ -4,17 +4,13 @@ Same case with num_splits in {1,2,4,8} must match golden. Small batch
 (b=1, s_q=1) uses the default heuristic (splits>1) without FORCE_SPLITS.
 """
 
-# Keep standalone scripts able to import MSA and shared test helpers.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[0]),
-                  str(_Path(__file__).resolve().parents[1])]
-
 import os
 import sys
 
 import torch
-from msa_test_utils import msa_gfx938_available
+from msa_test_utils import msa_gfx938_available, setup_test_paths
+
+setup_test_paths()
 import kernelkit as kk
 
 import msa
@@ -98,9 +94,15 @@ def main():
     # seqused-style tail -1: only the first 256 of 2048 are valid, so splits 1..7
     # of num_splits=8 are empty. Must match golden, not NaN from 0*NaN combine.
     p, t = _make_case(1, 1, 2048, 4)
+    # The reference must honor GPU lengths even when tensor factories default to CPU.
+    t.kv_scope.topk_length = torch.tensor([256], dtype=torch.int32, device=device)
+    with torch.device("cpu"):
+        limited = ref.ref_sparse_attn_decode(p, t)
+    t.kv_scope.topk_length = None
     t.kv_scope.indices_in_kvcache[..., 256:] = -1
     t.kv_scope.abs_indices[..., 256:] = -1
-    out_ref, _ = ref.ref_sparse_attn_decode(p, t)
+    out_ref, lse_ref = ref.ref_sparse_attn_decode(p, t)
+    torch.testing.assert_close(limited, (out_ref, lse_ref), atol=0, rtol=0)
     os.environ["FLASH_MLA_BF16_MSA_FORCE_SPLITS"] = "8"
     out, _ = _run_decode(p, t)
     torch.cuda.synchronize()

@@ -22,12 +22,6 @@ Env:
 MSA128_CORRECTNESS_ONLY=1 skips the performance section.
 """
 
-# Keep standalone scripts able to import MSA and shared test helpers.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[0]),
-                  str(_Path(__file__).resolve().parents[1])]
-
 import math
 import os
 import sys
@@ -35,8 +29,10 @@ import time
 
 
 import torch
+from msa_test_utils import msa_gfx938_available, setup_test_paths
+
+setup_test_paths()
 from csv_generate import _append_csv, _reset_csv
-from msa_test_utils import msa_gfx938_available
 import kernelkit as kk
 import rich.console
 import rich.table
@@ -188,8 +184,9 @@ def run_case(name, s_q, s_kv, indices, nan_from, q_s, k_s, v_s, p_s, seed,
     k = _fp8_randn(s_kv, (H_KV, D), gen, device)
     v = _fp8_randn(s_kv, (H_KV, D), gen, device)
     if nan_from is not None and 0 <= nan_from < s_kv:
-        k[nan_from:] = 0x7F
-        v[nan_from:] = 0x7F
+        for tail in (k[nan_from:], v[nan_from:]):
+            tail.fill_(float("nan"))
+            assert torch.isnan(tail.float()).all(), f"{name}: expected a NaN tail"
     sm_scale = D ** -0.5
     q_scale = torch.tensor([q_s], dtype=torch.float32, device=device)
     k_scale = torch.tensor([k_s], dtype=torch.float32, device=device)

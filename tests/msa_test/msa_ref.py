@@ -1,14 +1,9 @@
-
-# Keep standalone scripts able to import MSA and shared test helpers.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[0]),
-                  str(_Path(__file__).resolve().parents[1])]
-
 from typing import Optional, Tuple
 
 import torch
+from msa_test_utils import setup_test_paths
 
+setup_test_paths()
 from msa_lib import TestParam, Testcase, TestcaseForDecode, KVScope
 
 def _merge_two_lse(lse0: torch.Tensor, lse1: Optional[torch.Tensor], s_q: int, h_q: int) -> torch.Tensor:
@@ -98,7 +93,9 @@ def ref_sparse_attn_decode(
             gathered_v = gathered_k[..., :p.d_v]
         invalid_mask = indices == -1
         if kv_scope.topk_length is not None:
-            invalid_mask |= torch.arange(0, topk).view(1, 1, topk).broadcast_to(b, p.s_q, topk) >= kv_scope.topk_length.view(b, 1, 1)
+            positions = torch.arange(topk, device=indices.device)
+            lengths = kv_scope.topk_length.to(device=indices.device).view(b, 1, 1)
+            invalid_mask |= positions >= lengths
         return gathered_k, gathered_v, invalid_mask
 
     if p.h_kv == 1:

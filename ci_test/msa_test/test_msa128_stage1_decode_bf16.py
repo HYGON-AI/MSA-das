@@ -1,13 +1,6 @@
 """Stage1 BF16 decode benchmark and shared logic for the FP8 entry point."""
 from __future__ import annotations
 
-# Keep standalone scripts able to import MSA and shared test helpers.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[0]),
-                  str(_Path(__file__).resolve().parents[1])]
-
-
 import argparse
 from collections import defaultdict
 from dataclasses import asdict, dataclass
@@ -795,9 +788,10 @@ def run_decode(argv=None, *, dtype, default_timing="official", default_mode="gra
     configure_kernel(args)
     global torch
     import torch
-    from msa_test_utils import msa_gfx938_available
+    from msa_test_utils import msa_gfx938_available, setup_test_paths
     if not msa_gfx938_available(args.device):
         return 0
+    setup_test_paths()
     import msa
     from csv_generate import _append_csv, _reset_csv
 

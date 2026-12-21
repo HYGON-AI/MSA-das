@@ -1,19 +1,16 @@
 """Stage1 graph capture and replay regression tests for gfx938.
 
-Run with python3 tests/msa_test/test_msa128_stage1_graph.py after rebuilding msa.
+From this script's directory, run python3 test_msa128_stage1_graph.py.
 """
-
-# Keep standalone scripts able to import MSA and shared test helpers.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[0]),
-                  str(_Path(__file__).resolve().parents[1])]
-
 
 import gc
 import functools
 import os
 import unittest
+
+from msa_test_utils import setup_test_paths
+
+setup_test_paths()
 
 try:
     import torch
