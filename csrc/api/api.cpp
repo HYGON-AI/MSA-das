@@ -11,7 +11,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "MSA 128/128";
     m.def("msa128_verify8_spans_int8", &msa128::verify8_spans_int8,
           pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
-          pybind11::arg("spans"), pybind11::arg("scale"));
+          pybind11::arg("spans"), pybind11::arg("scale"), pybind11::arg("p_scale") = pybind11::none(),
+          "scale dequantizes Q/K/V. p_scale multiplies softmax weights before FP8 packing "
+          "and defaults to 1. Pass p_scale=scale to reproduce the shared-scale path.");
     using msa128::Verify8PageSelector;
     pybind11::class_<Verify8PageSelector>(m, "Verify8PageSelector", pybind11::module_local(),
         "select and select_scores reuse the same output buffer. Clone the result before "

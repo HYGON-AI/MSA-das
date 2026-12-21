@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ATen/ATen.h>
+#include <optional>
 
 // Owns one fixed-width graph workspace on the caller's execution stream.
 // Inputs may change in place. Consume selected pages before the next select.
@@ -24,6 +25,7 @@ private:
 // and the dynamic float32 output scale [B*8,1] consumed by the O projection.
 std::tuple<at::Tensor, at::Tensor> verify8_spans_int8(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
-    const at::Tensor& spans, const at::Tensor& scale);
+    const at::Tensor& spans, const at::Tensor& scale,
+    const std::optional<at::Tensor>& p_scale);
 
 }  // namespace msa128

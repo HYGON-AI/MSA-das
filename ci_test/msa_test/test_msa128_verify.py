@@ -140,5 +140,101 @@ def test_distinct_history_and_suffix_keys():
     torch.testing.assert_close(actual, q, rtol=1e-5, atol=0)
 
 
+@pytest.mark.parametrize("score", [2.0**100, torch.finfo(torch.float32).max, float("inf")])
+def test_last_page_has_priority_over_extreme_scores(score):
+    ends = torch.full((8,), 17 * 128, device="cuda", dtype=torch.int32)
+    ids = torch.arange(17, device="cuda", dtype=torch.int32)
+    selector = ops.Verify8PageSelector(ends, ids, torch.ones(1, device="cuda"), 17)
+    scores = torch.zeros(4, 128, 8, device="cuda")
+    scores[:, :16] = score
+    selected = selector.select_scores(scores)
+    assert (selected[..., -1] == 16).all()
+    assert (selected[..., 1:] > selected[..., :-1]).all()
+
+
+def test_small_qkv_descale_keeps_probability_nonzero():
+    q = torch.zeros(1, 8, 64, 128, device="cuda", dtype=FP8)
+    k = torch.zeros(1, 128, 4, 128, device="cuda", dtype=FP8)
+    v = torch.full(k.shape, 128.0, device="cuda").to(FP8)
+    spans = torch.zeros(1, 8, 4, 16, 4, dtype=torch.int32)
+    spans[..., 0, :] = torch.tensor([0, 1, 0, 1])
+    scale = torch.tensor([2.0**-12], device="cuda")
+    args = (q, k, v, spans.flatten(-2).cuda(), scale)
+    # A single visible value has probability one, independent of the logits.
+    expected = torch.full(q.shape, 128.0 * 2.0**-12, device="cuda")
+    for kwargs in ({}, {"p_scale": torch.tensor([2.0], device="cuda")}):
+        out, step = ops.msa128_verify8_spans_int8(*args, **kwargs)
+        torch.testing.assert_close(out.float() * step.view(1, 8, 1, 1),
+                                   expected, rtol=1e-6, atol=0)
+    for bad in (scale.cpu(), scale.half(), scale.repeat(2)):
+        with pytest.raises(RuntimeError, match="p_scale"):
+            ops.msa128_verify8_spans_int8(*args, p_scale=bad)
+
+
+def test_verify8_address_and_page_limits():
+    def shifted(t):
+        # Still contiguous but one element past the aligned allocation.
+        return t.new_empty(t.numel() + 1)[1:].view_as(t)
+
+    unit = torch.ones(1, device="cuda")
+    ends = torch.ones(8, device="cuda", dtype=torch.int32)
+    ids = torch.zeros(1, device="cuda", dtype=torch.int32)
+    selector = ops.Verify8PageSelector(ends, ids, unit, 1)
+    query = torch.zeros(8, 4, 128, device="cuda", dtype=FP8)
+    cache = torch.zeros(1, 1, 128, 128, device="cuda", dtype=FP8)
+    with pytest.raises(RuntimeError, match="aligned"):
+        selector.select(shifted(query), cache)
+    with pytest.raises(RuntimeError, match="index cache"):
+        selector.select(query, shifted(cache))
+    q = torch.zeros(1, 8, 64, 128, device="cuda", dtype=FP8)
+    kv = torch.zeros(1, 128, 4, 128, device="cuda", dtype=FP8)
+    spans = torch.zeros(1, 8, 4, 64, device="cuda", dtype=torch.int32)
+    for slot in range(4):
+        args = [q, kv, kv, spans, unit]
+        args[slot] = shifted(args[slot])
+        with pytest.raises(RuntimeError, match="unaligned"):
+            ops.msa128_verify8_spans_int8(*args)
+    # Geometry is checked before contiguity. Avoid allocating a 512 MiB pool.
+    too_many = kv.expand(8193, -1, -1, -1)
+    with pytest.raises(RuntimeError, match="KV pages"):
+        ops.msa128_verify8_spans_int8(q, too_many, too_many, spans, unit)
+    with pytest.raises(RuntimeError, match="batch"):
+        ops.msa128_verify8_spans_int8(q.expand(32768, -1, -1, -1), kv, kv, spans, unit)
+
+
+def test_selection_to_spans_with_live_suffix():
+    # Physical pages 2 and 0 hold history. Page 1 holds this step's suffix.
+    ids = torch.tensor([2, 0, 3], device="cuda", dtype=torch.int32)
+    ends = torch.empty(8, device="cuda", dtype=torch.int32)
+    unit = torch.ones(1, device="cuda")
+    selector = ops.Verify8PageSelector(ends, ids, unit, 3)
+    index_q = torch.ones(8, 4, 128, device="cuda").to(FP8)
+    cache = torch.ones(4, 1, 128, 128, device="cuda").to(FP8)
+    q = torch.zeros(1, 8, 64, 128, device="cuda", dtype=FP8)
+    k = torch.zeros(4, 128, 4, 128, device="cuda", dtype=FP8)
+    v = torch.zeros(k.shape)
+    v[2], v[0] = 1.0, 4.0
+    v[1, :8] = torch.arange(8, 16)[:, None, None]
+    v_gpu = v.cuda().to(FP8)
+    for history in (31, 128 + 31):
+        ends.copy_(history + torch.arange(1, 9, device="cuda", dtype=torch.int32))
+        pages = selector.select(index_q, cache)
+        # Clip padding against live ends before consuming the logical IDs.
+        start = pages * 128
+        valid = (ends[:, None, None] - start).clamp(0, 128)
+        valid.masked_fill_(pages < 0, 0)
+        prefix = (history - start).clamp(0, 128).minimum(valid)
+        base = ids[pages.clamp_min(0).long()] * 128
+        suffix = 128 + start - history
+        spans = torch.stack((base, prefix, suffix, valid), dim=-1).view(1, 8, 4, 64)
+        out, step = ops.msa128_verify8_spans_int8(q, k, v_gpu, spans, unit)
+        actual = out.float().cpu() * step.cpu().view(1, 8, 1, 1)
+        # Independent dense uniform attention over the true chronological KV.
+        values = torch.cat((v[2], v[0]))[:history]
+        expected = torch.stack([torch.cat((values, v[1, :n])).mean(0) for n in range(1, 9)])
+        expected = expected.repeat_interleave(16, dim=1).unsqueeze(0)
+        torch.testing.assert_close(actual, expected, atol=0.02, rtol=0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "--import-mode=importlib"]))

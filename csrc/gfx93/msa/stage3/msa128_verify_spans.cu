@@ -449,7 +449,8 @@ __global__ void __launch_bounds__(256, 1) msa_decode_compact_pages_gfx938(const 
 
 std::tuple<at::Tensor, at::Tensor> msa128::verify8_spans_int8(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
-    const at::Tensor& spans, const at::Tensor& scale) {
+    const at::Tensor& spans, const at::Tensor& scale,
+    const std::optional<at::Tensor>& p_scale) {
     TORCH_CHECK(q.dim() == 4 && q.size(0) > 0 && q.size(0) <= 32767, "invalid Verify8 batch");
     const int b = q.size(0);
     TORCH_CHECK(q.is_cuda() && q.sizes() == at::IntArrayRef({b, 8, 64, 128}), "expected VERIFY8 Q");
@@ -463,6 +464,11 @@ std::tuple<at::Tensor, at::Tensor> msa128::verify8_spans_int8(
     TORCH_CHECK(q.scalar_type() == at::kFloat8_e4m3fn && k.scalar_type() == q.scalar_type() &&
                 v.scalar_type() == q.scalar_type() && scale.scalar_type() == at::kFloat &&
                 scale.numel() == 1, "expected FP8 data with a scalar FP32 scale");
+    if (p_scale) {
+        TORCH_CHECK(p_scale->device() == q.device() && p_scale->scalar_type() == at::kFloat &&
+                    p_scale->numel() == 1 && p_scale->is_contiguous(),
+                    "expected p_scale to be a scalar FP32 tensor on the Q device");
+    }
     TORCH_CHECK(reinterpret_cast<uintptr_t>(spans.data_ptr()) % 16 == 0 &&
                 reinterpret_cast<uintptr_t>(q.data_ptr()) % 128 == 0 &&
                 reinterpret_cast<uintptr_t>(k.data_ptr()) % 128 == 0 &&
@@ -507,7 +513,10 @@ std::tuple<at::Tensor, at::Tensor> msa128::verify8_spans_int8(
     params.seqlen_k = k.size(0) * 128;
     params.max_seqlen = 8;
     params.is_e4m3 = true;
-    params.scales_q_ptr = params.scales_k_ptr = params.scales_v_ptr = params.scales_p_ptr = scale.data_ptr<float>();
+    params.scales_q_ptr = params.scales_k_ptr = params.scales_v_ptr = scale.data_ptr<float>();
+    // A small Q/K/V descale can round even the largest probability to FP8 zero.
+    // The device uses unit probability scale when this pointer is null.
+    params.scales_p_ptr = p_scale ? p_scale->data_ptr<float>() : nullptr;
     params.seqlenq_ngroups_swapped = true;
     params.num_splits = params.num_sm_parts = 1;
     params.partition_size = 2048;

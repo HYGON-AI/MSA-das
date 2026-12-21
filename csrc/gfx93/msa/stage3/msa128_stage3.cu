@@ -102,8 +102,8 @@ Flash_fwd_mla_params_dsa make_prefill_params(const PrefillArgs& a, bool is_fp8,
     dst.v_ptr = reinterpret_cast<bf16*>(a.v.data_ptr());
     dst.o_ptr = a.out.data_ptr();
     dst.sparse_indices = a.indices.data_ptr<int>();
-    dst.softmax_lse_ptr = a.lse.data_ptr<float>();
-    dst.scores_max_ptr = a.max_logits.data_ptr<float>();
+    dst.softmax_lse_ptr = a.lse.defined() ? a.lse.data_ptr<float>() : nullptr;
+    dst.scores_max_ptr = a.max_logits.defined() ? a.max_logits.data_ptr<float>() : nullptr;
     dst.scores_sum_ptr = nullptr;
 
     dst.block_table = nullptr;
@@ -234,8 +234,8 @@ at::Tensor paged_prefill(
     }
     auto out = at::empty(q.sizes(), q.options().dtype(at::kBFloat16));
     if (rows == 0) return out;
-    auto lse = at::empty({rows, 64}, q.options().dtype(at::kFloat));
-    auto maxima = at::empty_like(lse);
+    // Paged prefill returns only out. V2 skips both stores for null pointers.
+    at::Tensor maxima, lse;
     const PrefillArgs args{q, k, v, selected, sm_scale, 128, std::nullopt, std::nullopt,
                            q_scale, k_scale, v_scale, p_scale, out, maxima, lse};
     auto stream = reinterpret_cast<hipStream_t>(at::cuda::getCurrentCUDAStream().stream());

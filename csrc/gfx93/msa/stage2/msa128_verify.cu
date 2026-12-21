@@ -35,8 +35,11 @@ struct ScoreRow {
         // Stage1 only writes visible scores. Match the baseline -inf fill
         // here, and force the last causal page as in force_local_pages().
         if (page > end_page) return -INFINITY;
-        if (page == end_page) return 1.0e30f;
-        return pages[static_cast<int64_t>(page) * stride];
+        // Reserve +inf exclusively for the last visible page, even when
+        // select_scores receives saturated FP32 scores from another producer.
+        if (page == end_page) return INFINITY;
+        const float score = pages[static_cast<int64_t>(page) * stride];
+        return isnan(score) ? -INFINITY : fminf(score, std::numeric_limits<float>::max());
     }
 };
 
