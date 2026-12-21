@@ -273,7 +273,9 @@ def main() -> None:
     args = parse_args()
     from msa_test_utils import msa_gfx938_available
     if not msa_gfx938_available():
-        return
+        if not args.worker:
+            print("RESULT=SKIP", flush=True)
+        raise SystemExit(SKIP_EXIT_CODE)
     if args.worker:
         if args.case == "both":
             raise ValueError("worker requires one concrete --case")

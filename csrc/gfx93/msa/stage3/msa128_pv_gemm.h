@@ -483,6 +483,8 @@ __forceinline__ __device__ void pv_gemm_msa128_h4bt_n32_ss_topk2048_fast(
             inline_buffer_load_dwordx4_lds(v_lds, v_ptr, off, (pos / N_GROUPS) * 32 + h * 16, voff);
         }
     };
+    // msa_prefill_nopage_64_h4bt_n32_ss prefetches V panels 0 and 1 before softmax.
+    // After reading each LDS slot, reuse it for panel pos + 2.
     constexpr int panels = 2 * N_GROUPS;
     #pragma unroll
     for (int pos = 0; pos < panels; ++pos) {
