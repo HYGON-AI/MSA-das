@@ -54,6 +54,7 @@ constexpr int kDecodeV2Pages = 1;
 constexpr int kDecodeV3Pages = 12;
 constexpr int kFp8DecodeBlockM = 32;
 constexpr int kFp8DecodePages = 16;
+constexpr int kVerifyPages = 24;
 
 constexpr int kV5Chunk = 32;
 constexpr int kV5PanelSize = 32;

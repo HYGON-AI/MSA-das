@@ -6,7 +6,7 @@ MSA-das 在海光 HCU 上实现 MiniMax Sparse Attention（MSA）和 MSA2。两�
 | --- | --- | --- |
 | Stage1 打分 | BF16 或 FP8，按 128-token 页打分 | Q8K8，按 16-token 逻辑块打分 |
 | Stage2 选择 | 每行每个索引头选 16 页 | 每行选最多 128 块，所有主 Q 头共享 |
-| Stage3 输入 | Expand 后的 2048 个 token 索引 | 逻辑块 ID 和有效长度，直接读取 KV |
+| Stage3 输入 | 2048 个 token 索引，或 FP8 分页 Prefill / Verify8 专用布局 | 逻辑块 ID 和有效长度，直接读取 KV |
 | 主 Attention | 64 个 Q 头，Q/K/V 均为 D128 | 128 个 Q 头，Q/K 为 D256，V 为 D192 |
 | 数据类型 | BF16 支持 1 或 4 个 KV 头，FP8 E4M3FN 支持 4 个 KV 头，按张量缩放 | Q8KV8，K 和 V 共用一份 FP8 缓存 |
 
@@ -109,6 +109,8 @@ python3 tests/msa_test/test_msa128_stage2.py
 python3 tests/msa_test/test_msa128_live_topk.py
 python3 tests/msa_test/test_msa128_expand.py
 python3 tests/msa_test/test_msa128_fp8_prefill_graph.py
+python3 tests/msa_test/test_msa128_paged_prefill.py
+python3 tests/msa_test/test_msa128_verify.py
 ```
 
 Stage3 回归入口执行 Prefill、Decode、Split-KV 和分块 Prefill 四个脚本。`--fail-fast` 表示首次失败即停止。
@@ -207,6 +209,14 @@ print(out.shape, out.dtype)  # [32, 64, 128], torch.bfloat16
 ```
 
 </details>
+
+### gfx938 上的 FP8 分页 Prefill 与 Verify8
+
+以下接口可通过 `msa` 或 `msa.cuda` 调用，使用同一设备上的 E4M3FN 数据、连续 int32 元数据和单元素 FP32 缩放张量。每页 128 个 token，每个 KV 头选 16 页。不满足下列条件时继续用上面的通用接口。
+
+- `msa128_paged_prefill(q, k, v, selected, k_end, cu_q, page_table, sm_scale, q_scale, k_scale, v_scale, p_scale)` 直接读逻辑页，返回 BF16 输出。Q 为 `[R,64,128]`，K/V 为 `[128*N,4,128]`，最后一维连续。选页结果 `[R,4,16]` 用 -1 补齐，`k_end[R]` 是每行可见 token 数。`cu_q[S+1]` 是从 0 到 R 的分段前缀和，`page_table[S,P]` 将每段逻辑页映射到物理页。示例见[分页对照测试](tests/msa_test/test_msa128_paged_prefill.py)。
+- `Verify8PageSelector(ends, page_ids, scale, pages_per_request)` 用于 B 个请求，每个请求 8 个查询，B 为 1 到 32，页容量 P 为 1 到 2048。构造时传入每行可见长度 `ends[8*B]` 和扁平物理页表 `page_ids[B*P]`。在图捕获前构造，回放前可原地更新输入。`select(query, cache)` 接受连续的索引 Q `[8*B,4,128]` 和 K `[N,1,128,128]`。`select_scores(scores)` 接受 FP32 分数 `[4,ceil(P/128)*128,8*B]`。两个方法复用同一输出 `[8*B,4,16]`，需要保留结果时调用 `clone()`，不同并发流各用一个实例。短行可包含超出可见长度的填充页，生成描述符时须按 ends 裁剪。
+- `msa128_verify8_spans_int8(q, k, v, spans, scale)` 接受连续的 Q `[B,8,64,128]`、K/V `[N,128,4,128]` 和描述符 `[B,8,4,64]`。每页四个整数 `(history_base, history_len, suffix_base, valid_len)`，满足 `0 <= history_len <= valid_len <= 128`。页内偏移 i 在历史段时读取物理 token `history_base+i`，在后缀段时读取 `suffix_base+i`。空页可写为 `(-1,0,0,0)`。调用方负责生成有效描述符，不能直接传选页结果。返回与 Q 同形状的 INT8 输出和 `[8*B,1]` 的逐 token FP32 尺度。示例见[历史与后缀边界测试](tests/msa_test/test_msa128_verify.py)。
 
 ## MSA2 调用
 

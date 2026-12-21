@@ -197,8 +197,8 @@ static inline int msa128_fp8_prefill_v2_slots() {
     return n;
 }
 
-template<typename T>
-static inline void run_msa128_fp8_prefill_64x4_dispatch(Flash_fwd_mla_params_dsa& params, hipStream_t stream) {
+template<typename T, typename Params>
+static inline void run_msa128_fp8_prefill_64x4_dispatch(Params& params, hipStream_t stream) {
     if (params.h_k != 4) {
         throw std::runtime_error("MSA128 FP8 prefill only supports 64:4 (h_k == 4)");
     }
@@ -230,6 +230,14 @@ static inline void run_msa128_fp8_prefill_64x4_dispatch(Flash_fwd_mla_params_dsa
     dimGrid_bt.x = (s_q_tokens + tokens_per_cta - 1) / tokens_per_cta;
     dimGrid_bt.y = params.h_k;
     dimGrid_bt.z = params.b;
+
+    if constexpr (std::is_same_v<Params, flash::PagedPrefillParams>) {
+        // The two-slot ring needs 16 KiB. No expanded indices are read.
+        flash::msa_prefill_nopage_64_h4bt_n32_fp8_v2<
+            Kernel_traits_h4bt, false, false, 2, Params>
+            <<<dimGrid_bt, dimBlock, 16 * 1024, stream>>>(params);
+        return;
+    }
 
     if (msa128_fp8_prefill_kernel_version() == 2) {
         const int n_slots = msa128_fp8_prefill_v2_slots();

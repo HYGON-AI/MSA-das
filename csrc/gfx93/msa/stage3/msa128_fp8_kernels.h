@@ -175,6 +175,41 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_fp8(con
 #endif
 }
 
+// A wave consumes one 32-token group per lane. Each logical page supplies
+// four groups, with the final group clipped to the exclusive causal end.
+struct PagedPrefillParams : Flash_fwd_mla_params_dsa {
+    const int* k_end;
+    const int* cu_q;
+    const int* page_table;
+    int segments;
+    int pages_per_segment;
+};
+
+__device__ __forceinline__ void paged_group_meta(
+        const int* selected, int query, const PagedPrefillParams& p,
+        int& base, int& count) {
+    base = count = 0;
+    const int lane = threadIdx.x & 63;
+    const int page = selected[lane / 4];
+    const int offset = (lane % 4) * 32;
+    if (page < 0 || page >= p.pages_per_segment) return;
+    const int end = p.k_end[query];
+    const int start = page * 128 + offset;
+    if (end <= start) return;
+
+    // One request can own several segments (e.g. zigzag PCP).
+    int lo = 0, hi = p.segments;
+    while (hi - lo > 1) {
+        const int mid = lo + (hi - lo) / 2;
+        if (p.cu_q[mid] <= query) lo = mid;
+        else hi = mid;
+    }
+    const int physical = p.page_table[int64_t(lo) * p.pages_per_segment + page];
+    if (physical < 0 || physical >= p.seqlen_k / 128) return;
+    base = physical * 128 + offset;
+    count = min(32, end - start);
+}
+
 // FP8 64:4 prefill v2. Same math and CTA mapping as v1 (1 kv_head x 4 tokens,
 // one warp per token); the K/V load schedule is the ring pipeline in
 // mla_msa_fp8_h4bt_n32_v2.h. Dynamic LDS = 4 warps * N_SLOTS * 2KB.
@@ -218,13 +253,17 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
         st.lds = msa_fp8_prefill_v2_smem;
         st.warp_lds_bytes = warp_id * N_SLOTS * Msa128Fp8V2Stream<N_SLOTS>::SLOT_BYTES;
         st.k_base = VA_LIMIT_BITS(reinterpret_cast<uint64_t>(params.k_ptr)
-                                  + static_cast<uint64_t>(kv_head * params.k_head_stride));
+                                  + static_cast<uint64_t>(kv_head) * params.k_head_stride);
         st.v_base = VA_LIMIT_BITS(reinterpret_cast<uint64_t>(params.v_ptr)
-                                  + static_cast<uint64_t>(kv_head * params.v_head_stride));
+                                  + static_cast<uint64_t>(kv_head) * params.v_head_stride);
         st.k_stride = params.k_row_stride;
         st.v_stride = params.v_row_stride;
-        msa128_fp8_v2_build_group_meta<NeedIndexGuard>(
-            index_ptr, params.seqlen_k, st.meta_idx0, st.meta_nvalid);
+        if constexpr (std::is_same_v<Params, PagedPrefillParams>) {
+            paged_group_meta(index_ptr, token_of_warp, params, st.meta_idx0, st.meta_nvalid);
+        } else {
+            msa128_fp8_v2_build_group_meta<NeedIndexGuard>(
+                index_ptr, params.seqlen_k, st.meta_idx0, st.meta_nvalid);
+        }
 
         float q_scale = params.scales_q_ptr ? params.scales_q_ptr[0] : 1.f;
         float k_scale = params.scales_k_ptr ? params.scales_k_ptr[0] : 1.f;
@@ -291,8 +330,8 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
 
         constexpr bool Is_Interleave = true;
         const int lane_id = threadIdx.x & 63;
-        const int row_offset_o_token = bidb * int64_t(params.o_batch_stride)
-                                     + token_of_warp * int64_t(params.o_row_stride);
+        const int64_t row_offset_o_token = bidb * int64_t(params.o_batch_stride)
+                                         + token_of_warp * int64_t(params.o_row_stride);
         const int row_offset_lse_token = bidb * params.seqlen_q
                                        + token_of_warp * (params.ngroups * params.h_k);
         if (warp_active && lane_id < WARP_M && params.scores_max_ptr != nullptr) {

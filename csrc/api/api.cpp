@@ -3,11 +3,30 @@
 #include "sparse_fwd.h"
 #include "sparse_decode.h"
 #include "msa128.h"
+#include "msa128_verify.h"
 #include "gfx93/msa2/stage1/common/msa2_stage1.h"
 #include "gfx93/msa2/stage2/msa2_stage2.h"
 #include "gfx93/msa2/stage3/common/msa2_stage3.h"
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "MSA 128/128";
+    m.def("msa128_verify8_spans_int8", &msa128::verify8_spans_int8,
+          pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+          pybind11::arg("spans"), pybind11::arg("scale"));
+    using msa128::Verify8PageSelector;
+    pybind11::class_<Verify8PageSelector>(m, "Verify8PageSelector", pybind11::module_local(),
+        "select and select_scores reuse the same output buffer. Clone the result before "
+        "the next call to retain it. Use a separate selector for each concurrent stream.")
+        .def(pybind11::init<at::Tensor, at::Tensor, at::Tensor, int64_t>(),
+             pybind11::arg("ends"), pybind11::arg("page_ids"), pybind11::arg("scale"),
+             pybind11::arg("pages_per_request"))
+        .def("select", &Verify8PageSelector::select)
+        .def("select_scores", &Verify8PageSelector::select_scores);
+    m.def("msa128_paged_prefill", &msa128::stage3::paged_prefill,
+          pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
+          pybind11::arg("selected"), pybind11::arg("k_end"),
+          pybind11::arg("cu_q"), pybind11::arg("page_table"), pybind11::arg("sm_scale"),
+          pybind11::arg("q_scale"), pybind11::arg("k_scale"),
+          pybind11::arg("v_scale"), pybind11::arg("p_scale"));
     m.def(
         "sparse_decode_fwd",
         &sparse_attn_decode_interface,

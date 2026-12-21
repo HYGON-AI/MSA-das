@@ -122,6 +122,14 @@ struct PrefillArgs {
 // is not MSA and the caller must use the DSA path.
 bool prefill(const PrefillArgs& args);
 
+// FP8 64:4, Top16 logical pages. Returns BF16 output only.
+at::Tensor paged_prefill(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& selected, const at::Tensor& k_end,
+    const at::Tensor& cu_q, const at::Tensor& page_table, float sm_scale,
+    const at::Tensor& q_scale, const at::Tensor& k_scale,
+    const at::Tensor& v_scale, const at::Tensor& p_scale);
+
 struct DecodeArgs {
     const at::Tensor& q;             // [b, s_q, h_q, 128]
     const at::Tensor& kv;            // [num_blocks, page_size, h_kv, 128]

@@ -30,6 +30,7 @@ constexpr uint32_t kKRearrangeBit = 0x40000u;
 
 constexpr int kDecodeFp8TilesM = kFp8DecodeBlockM / kMmaM;
 
+template<bool Full>
 __device__ __forceinline__ void compute_decode_group(
     const union_vec16_fp8 (&q_reg)[kDecodeFp8TilesM][2],
     const union_vec16_fp8 (&k_regs)[2][2],
@@ -66,7 +67,7 @@ __device__ __forceinline__ void compute_decode_group(
         const uint32_t bnd = bnd_reg[m];
         const uint32_t lim =
             bnd < static_cast<uint32_t>(kv_len) ? bnd : static_cast<uint32_t>(kv_len);
-        if (col0 + kGroupTokens <= static_cast<int>(lim)) {
+        if (Full || col0 + kGroupTokens <= static_cast<int>(lim)) {
             #pragma unroll
             for (int n = 0; n < 2; ++n) {
                 #pragma unroll
@@ -89,19 +90,25 @@ __device__ __forceinline__ void compute_decode_group(
     }
 }
 
+template<bool Verify>
 __global__ void __launch_bounds__(kNumThreads, 2)
 msa128_stage1_page_max_decode_fp8(
     const uint8_t* A_data, const uint8_t* B_data, float* D_data,
     const uint32_t* KE, const int* page_ids, const int* meta, const int* work_prefix,
     const float* q_scale_ptr, const float* k_scale_ptr,
     const int B, const int num_heads, const int num_kv_heads,
-    const int contig_k_row_stride, const int total_q, const int max_k_tiles) {
+    const int contig_k_row_stride, const int total_q, const int max_k_tiles, int physical_pages) {
     constexpr int TilesM = kDecodeFp8TilesM;
     constexpr int WaveBytes = 2 * kSlotBytes;
     static_assert(TilesM == 2 && WaveBytes == 4096);
     __shared__ __align__(16) int8_t smem[kWarps * WaveBytes];
 
-    const int gid = static_cast<int>(blockIdx.x);
+    int gid = static_cast<int>(blockIdx.x);
+    if constexpr (Verify) {
+        // Interleave requests with equal work to spread page reads over memory channels.
+        const int batch = gid % B;
+        gid = work_prefix[batch] + gid / B;
+    }
     const int hkv = static_cast<int>(blockIdx.z);
     if (hkv >= num_kv_heads || gid >= work_prefix[B]) return;
     const int b = find_batch(work_prefix, B, gid);
@@ -127,6 +134,7 @@ msa128_stage1_page_max_decode_fp8(
 
     uint32_t bounds[TilesM];
     uint32_t max_boundary = 0;
+    uint32_t min_boundary = kv_len;
     #pragma unroll
     for (int m = 0; m < TilesM; ++m) {
         const int row = m * kMmaM + lane % kMmaM;
@@ -136,6 +144,7 @@ msa128_stage1_page_max_decode_fp8(
             const int q_local = q_row0 + token;
             if (KE != nullptr) {
                 boundary = KE[q_off + q_local];
+                if constexpr (Verify) boundary = max(0, static_cast<int>(boundary));
             } else {
                 const int end = q_local + qo_off + 1;
                 boundary = static_cast<uint32_t>(end < kv_len ? (end > 0 ? end : 0) : kv_len);
@@ -143,12 +152,14 @@ msa128_stage1_page_max_decode_fp8(
         }
         bounds[m] = boundary < static_cast<uint32_t>(kv_len) ? boundary : kv_len;
         max_boundary = max_boundary > bounds[m] ? max_boundary : bounds[m];
+        if constexpr (Verify) min_boundary = min(min_boundary, bounds[m]);
     }
     // k_end need not be monotonic: use all rows, not just the last Q row.
     #pragma unroll
     for (int delta = 8; delta > 0; delta >>= 1) {
         const uint32_t other = __shfl_xor(max_boundary, delta, kWarpSize);
         max_boundary = max_boundary > other ? max_boundary : other;
+        if constexpr (Verify) min_boundary = min(min_boundary, __shfl_xor(min_boundary, delta, kWarpSize));
     }
     const int max_ke = static_cast<int>(max_boundary);
     const int visible_pages = (max_ke + kPageSize - 1) / kPageSize;
@@ -191,7 +202,13 @@ msa128_stage1_page_max_decode_fp8(
         const uint8_t* page_ptr;
         int row_stride;
         if (page_ids != nullptr) {
-            const int phys = page_ids[page_off + page];
+            int phys = page_ids[page_off + page];
+            if constexpr (Verify) {
+                if (static_cast<unsigned>(phys) >= static_cast<unsigned>(physical_pages)) {
+                    __builtin_trap();
+                    return;
+                }
+            }
             page_ptr = B_data + (static_cast<int64_t>(phys) * num_kv_heads + hkv) *
                                    kPageSize * kHeadDim;
             row_stride = kHeadDim;
@@ -218,6 +235,7 @@ msa128_stage1_page_max_decode_fp8(
             }
         };
         const int visible = min(page_valid, max_ke - page_base);
+        const bool full = Verify && page_base + kPageSize <= static_cast<int>(min_boundary);
         load_chunk(0);
         #pragma unroll 1
         for (int chunk = 0; chunk < visible; chunk += kGroupTokens) {
@@ -231,7 +249,11 @@ msa128_stage1_page_max_decode_fp8(
             // All four DS reads have retired, so the next MLS can reuse
             // the wave's private LDS while MMAC consumes the current VGPRs.
             if (chunk + kGroupTokens < visible) load_chunk(chunk + kGroupTokens);
-            compute_decode_group(q_reg, k_regs, head_max, bounds, page_base + chunk, kv_len, lane);
+            if (full) {
+                compute_decode_group<true>(q_reg, k_regs, head_max, bounds, page_base + chunk, kv_len, lane);
+            } else {
+                compute_decode_group<false>(q_reg, k_regs, head_max, bounds, page_base + chunk, kv_len, lane);
+            }
         }
         #pragma unroll
         for (int m = 0; m < TilesM; ++m) {
@@ -243,8 +265,13 @@ msa128_stage1_page_max_decode_fp8(
             if (lane < kMmaM && token < tile_q_count) {
                 const int hq = hkv * qph + row % qph;
                 if (mx != -std::numeric_limits<float>::infinity()) mx *= scale;
-                D_data[(static_cast<int64_t>(hq) * max_k_tiles + page) * total_q +
-                       q_off + q_row0 + token] = mx;
+                const int q = q_off + q_row0 + token;
+                if constexpr (Verify) {
+                    const auto quartet = static_cast<int64_t>(hq) * (total_q / 4) + q / 4;
+                    D_data[(quartet * max_k_tiles + page) * 4 + q % 4] = mx;
+                } else {
+                    D_data[(static_cast<int64_t>(hq) * max_k_tiles + page) * total_q + q] = mx;
+                }
             }
         }
     }
@@ -252,11 +279,12 @@ msa128_stage1_page_max_decode_fp8(
 
 #else  // !__gfx938__: stub so the fatbinary links; the host never launches fp8 elsewhere.
 
+template<bool Verify>
 __global__ void __launch_bounds__(kNumThreads, 2)
 msa128_stage1_page_max_decode_fp8(
     const uint8_t*, const uint8_t*, float*, const uint32_t*, const int*, const int*,
     const int*, const float*, const float*, const int, const int, const int, const int,
-    const int, const int) {}
+    const int, const int, int) {}
 
 #endif  // __gfx938__
 
@@ -283,7 +311,33 @@ void launch_msa128_stage1_decode_fp8_gfx938(
     if (total_work <= 0 || total_q <= 0) return;
     const dim3 grid(static_cast<unsigned>(total_work), 1, static_cast<unsigned>(Hkv));
     const dim3 block(kNumThreads);
-    msa128_stage1_page_max_decode_fp8<<<grid, block, 0, stream>>>(
+    msa128_stage1_page_max_decode_fp8<false><<<grid, block, 0, stream>>>(
         q_ptr, k_ptr, d_ptr, ke_ptr, page_ids, meta, work_prefix, q_scale, k_scale, B, Hq,
-        Hkv, contig_k_row_stride, total_q, max_k_tiles);
+        Hkv, contig_k_row_stride, total_q, max_k_tiles, 0);
+}
+
+void launch_verify8_stage1_decode_fp8_gfx938(
+    const uint8_t* q_ptr,
+    const uint8_t* k_ptr,
+    float* d_ptr,
+    const uint32_t* ke_ptr,
+    const int* page_ids,
+    const int* meta,
+    const int* work_prefix,
+    const float* q_scale,
+    const float* k_scale,
+    int B,
+    int total_work,
+    int Hq,
+    int Hkv,
+    int contig_k_row_stride,
+    int total_q,
+    int max_k_tiles,
+    hipStream_t stream, int physical_pages) {
+    if (total_work <= 0 || total_q <= 0) return;
+    const dim3 grid(static_cast<unsigned>(total_work), 1, static_cast<unsigned>(Hkv));
+    const dim3 block(kNumThreads);
+    msa128_stage1_page_max_decode_fp8<true><<<grid, block, 0, stream>>>(
+        q_ptr, k_ptr, d_ptr, ke_ptr, page_ids, meta, work_prefix, q_scale, k_scale, B, Hq,
+        Hkv, contig_k_row_stride, total_q, max_k_tiles, physical_pages);
 }

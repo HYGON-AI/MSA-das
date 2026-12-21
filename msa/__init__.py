@@ -26,6 +26,9 @@ if find_spec(__name__ + ".cuda") is not None:
         build_msa128_page_table_from_kv_indices,
     )
     from .cuda import (
+        Verify8PageSelector,
+        msa128_paged_prefill,
+        msa128_verify8_spans_int8,
         msa2_expand_block_indexes,
         msa2_stage1_block_max_fp8,
         msa2_stage1_compress_fp8,
@@ -40,6 +43,9 @@ __all__ = [
     "flash_mla_with_kvcache",
     "flash_mla_sparse_fwd",
     # MSA 128
+    "Verify8PageSelector",
+    "msa128_paged_prefill",
+    "msa128_verify8_spans_int8",
     "expand_kv_block_indexes_to_token_indices",
     "msa128_stage1_page_max",
     "msa128_stage2_topk_select",

@@ -196,6 +196,64 @@ bool is_msa128_shape(int64_t d_qk, int64_t d_v, int64_t h_q, int64_t h_kv, int64
     return d_qk == 128 && d_v == 128 && h_q == 64 && (h_kv == 1 || h_kv == 4) && topk == 2048;
 }
 
+at::Tensor paged_prefill(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& selected, const at::Tensor& k_end,
+    const at::Tensor& cu_q, const at::Tensor& page_table, float sm_scale,
+    const at::Tensor& q_scale, const at::Tensor& k_scale,
+    const at::Tensor& v_scale, const at::Tensor& p_scale) {
+    TORCH_CHECK(q.is_cuda(), "MSA paged prefill requires device inputs");
+    c10::cuda::CUDAGuard device_guard{q.device()};
+    const auto* props = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(std::string(props->gcnArchName).compare(0, 6, "gfx938") == 0,
+                "MSA paged prefill requires gfx938");
+    constexpr auto limit = std::numeric_limits<int>::max();
+    for (const auto* t : {&q, &k, &v}) {
+        TORCH_CHECK(t->device() == q.device() && t->scalar_type() == at::kFloat8_e4m3fn &&
+                    t->dim() == 3 && t->size(2) == 128 && t->stride(2) == 1 &&
+                    t->stride(0) <= limit && t->stride(1) <= limit,
+                    "expected FP8 Q/K/V with contiguous head dimension 128");
+    }
+    const auto rows = q.size(0);
+    TORCH_CHECK(rows <= limit / 64 && q.size(1) == 64 && k.size(1) == 4 &&
+                k.sizes() == v.sizes() && k.size(0) > 0 && k.size(0) <= limit &&
+                k.size(0) % 128 == 0, "expected Q[rows,64,128] and paged K/V[tokens,4,128]");
+    for (const auto* t : {&selected, &k_end, &cu_q, &page_table}) {
+        TORCH_CHECK(t->device() == q.device() && t->scalar_type() == at::kInt &&
+                    t->is_contiguous(), "paged metadata must be contiguous device int32");
+    }
+    TORCH_CHECK(selected.sizes() == at::IntArrayRef({rows, 4, 16}) &&
+                k_end.dim() == 1 && k_end.size(0) == rows &&
+                cu_q.dim() == 1 && cu_q.numel() >= 2 && cu_q.numel() <= limit &&
+                page_table.dim() == 2 && page_table.size(0) == cu_q.numel() - 1 &&
+                page_table.size(1) > 0 && page_table.size(1) <= limit / 128,
+                "invalid logical page selection or segment geometry");
+    for (const auto* t : {&q_scale, &k_scale, &v_scale, &p_scale}) {
+        TORCH_CHECK(t->device() == q.device() && t->scalar_type() == at::kFloat &&
+                    t->numel() == 1, "expected one FP32 scale per tensor on the Q device");
+    }
+    auto out = at::empty(q.sizes(), q.options().dtype(at::kBFloat16));
+    if (rows == 0) return out;
+    auto lse = at::empty({rows, 64}, q.options().dtype(at::kFloat));
+    auto maxima = at::empty_like(lse);
+    const PrefillArgs args{q, k, v, selected, sm_scale, 128, std::nullopt, std::nullopt,
+                           q_scale, k_scale, v_scale, p_scale, out, maxima, lse};
+    auto stream = reinterpret_cast<hipStream_t>(at::cuda::getCurrentCUDAStream().stream());
+    flash::PagedPrefillParams params{};
+    static_cast<Flash_fwd_mla_params_dsa&>(params) = make_prefill_params(args, true, stream);
+    params.topk = params.partition_size = 16 * 128;
+    params.cu_count = props->multiProcessorCount;
+    params.k_end = k_end.data_ptr<int>();
+    params.cu_q = cu_q.data_ptr<int>();
+    params.page_table = page_table.data_ptr<int>();
+    params.segments = page_table.size(0);
+    params.pages_per_segment = page_table.size(1);
+    run_msa128_fp8_prefill_64x4_dispatch<BFloat16>(params, stream);
+    const auto error = hipGetLastError();
+    TORCH_CHECK(error == hipSuccess, "MSA paged prefill launch failed: ", hipGetErrorString(error));
+    return out;
+}
+
 bool prefill(const PrefillArgs& args) {
     if (!is_msa128_shape(args.q.size(-1), args.d_v, args.q.size(1), args.kv.size(1),
                          args.indices.size(2))) {
