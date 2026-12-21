@@ -195,9 +195,9 @@ def msa128_stage2_topk_select(
         force_end_blocks: always include the last N live pages.
         output: optional preallocated ``[total_q, Hq, 16]`` int32.
         k_end: optional contiguous device int32 ``[total_q]`` exclusive token
-            bounds. Scores beyond each bound must be ``-inf``. Enables fused
-            small-query selection; frontier ties use the full-width sorter.
-            Omit this argument to preserve the original selection path.
+            bounds. Scores beyond each bound must be ``-inf``. The kernel can
+            skip masked pages unless a suffix is forced. Ties at the selection
+            boundary preserve the original full-width page choices.
 
     Returns:
         ``kv_block_indexes``: ``[total_q, Hq, 16]`` int32, ascending page ids,

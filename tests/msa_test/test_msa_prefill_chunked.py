@@ -15,12 +15,12 @@ a contiguous 189952-token KV pool.
 Run both the all-valid control and the -1-padding regression case::
 
   HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 \
-    python3 test_flash_mla_msa128_prefill_chunked.py
+    python3 test_msa_prefill_chunked.py
 
 Run only the bug case::
 
   HIP_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 \
-    python3 test_flash_mla_msa128_prefill_chunked.py \
+    python3 test_msa_prefill_chunked.py \
       --case invalid-padding
 """
 
@@ -273,7 +273,9 @@ def main() -> None:
     args = parse_args()
     from msa_test_utils import msa_gfx938_available
     if not msa_gfx938_available():
-        return
+        if not args.worker:
+            print("RESULT=SKIP", flush=True)
+        raise SystemExit(SKIP_EXIT_CODE)
     if args.worker:
         if args.case == "both":
             raise ValueError("worker requires one concrete --case")

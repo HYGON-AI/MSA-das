@@ -67,7 +67,11 @@ def test_exact_topk_tile_and_length_boundaries(gfx938, init, local):
 
 @pytest.mark.parametrize(("rows", "width"), [
     (5, 512), (5, 513), (97, 1024), (5, 1025), (5, 2049), (5, 4097),
-    (97, 8192), (97, 9216), (5, 10241), (5, 16384), (5, 16385),
+    (97, 8192), (97, 9216), (5, 8449), (5, 9217), (5, 10241), (5, 10753),
+    (5, 12288), (5, 12289), (5, 16384), (5, 16385),
+    # On 72 CUs the 2048-column segments change CTA size at 9 rows,
+    # then switch to one CTA per row at 24 rows.
+    (8, 16384), (9, 16384), (23, 12289), (24, 12289),
 ])
 def test_topk_dispatch_odd_offsets_and_fp32_keys(gfx938, rows, width):
     from msa import msa2_stage2_topk_select
@@ -85,6 +89,29 @@ def test_topk_dispatch_odd_offsets_and_fp32_keys(gfx938, rows, width):
     gpu.copy_(score)
     visible = device_int([width, width, 128, 129] + [width - 1] * (rows - 5) + [width], gfx938)
     check_topk(msa2_stage2_topk_select(gpu, visible), score, visible, 1, 9)
+
+
+@pytest.mark.parametrize(("width", "items"), [(2048, 8), (4096, 8), (9216, 12)])
+def test_topk_pair_maxima_tie_at_probe_threshold(gfx938, width, items):
+    from msa import msa2_stage2_topk_select
+
+    init, local = 1, 9
+    need = 128 - init - local
+    span = 2 * items
+    # The last candidate at this visibility opens the 118th nonempty pair.
+    threshold = (need - 1) * span + 1 + local
+    lengths = [threshold - 1, threshold, threshold + 1, width, width]
+    score = torch.full((len(lengths), width), torch.nan, dtype=torch.float32)
+    for row, v in enumerate(lengths):
+        end = v - local
+        # Only the last live ID of each pair wins. Equal maxima must not
+        # trigger the shortcut that selects the first IDs of a uniform row.
+        score[row, init:end] = 0
+        score[row, span - 1:end:span] = 1
+        score[row, end - 1] = 1
+    score[-1, init:width - local] = 1
+    visible = device_int(lengths, gfx938)
+    check_topk(msa2_stage2_topk_select(score.to(gfx938), visible, init, local), score, visible, init, local)
 
 
 @pytest.mark.parametrize(("init", "local"), [(0, 1), (1, 9), (126, 1)])
@@ -117,6 +144,22 @@ def test_topk_segment_padding_ties_and_invalid_rows(gfx938, init, local):
     actual = msa2_stage2_topk_select(score.to(gfx938), visible, init, local, ids[1:-1], lens[1:-1])
     check_topk(actual, score, visible, init, local)
     assert (ids[[0, -1]] == -31).all().item() and (lens[[0, -1]] == -31).all().item()
+
+
+@pytest.mark.parametrize("width", [9216, 16384, 32769])
+def test_topk_low_bits_after_wide_prefix(gfx938, width):
+    from msa import msa2_stage2_topk_select
+
+    # The cut needs the low bits. Relative to 1.0, maxima of 4 and 16
+    # need 25 and 26 bits including the padding offset. Exercise both
+    # radix widths and force later IDs to compete across segments.
+    score = torch.ones((3, width), dtype=torch.float32)
+    score[:, 1] = torch.tensor([4.0, 16.0, torch.inf])
+    score[2, 512:1024] = -torch.inf
+    score[:, 50:210].view(torch.int32).add_(1)
+    score[:, width - 69:width - 9].view(torch.int32).add_(2)
+    visible = device_int([width] * len(score), gfx938)
+    check_topk(msa2_stage2_topk_select(score.to(gfx938), visible), score, visible, 1, 9)
 
 
 def test_exact_topk_fp32_bits_and_zero_ties(gfx938):
@@ -247,7 +290,7 @@ def test_q8k8_stage1_to_topk_and_main_kv_expand(gfx938, is_prefill):
     )
 
 
-@pytest.mark.parametrize("width", [192, 16385])
+@pytest.mark.parametrize("width", [192, 9217, 10241, 12289, 16385, 32769])
 def test_topk_graph_replays_live_visibility_and_scores(gfx938, width):
     from msa import msa2_stage2_topk_select
 
@@ -268,6 +311,14 @@ def test_topk_graph_replays_live_visibility_and_scores(gfx938, width):
         graph.replay()
         check_topk(out, score, visible, 1, 9)
 
+        # Change the normalized key range across replays of the same graph.
+        score.fill_(1.0)
+        score[0, 1] = 4.0
+        score[0, width - 10] = 2.0
+        graph.replay()
+        check_topk(out, score, visible, 1, 9)
+
+        score.zero_()
         visible.copy_(device_int([131, width], gfx938))
         score[0, 120] = 10.0
         score[1, width - 10] = 10.0
@@ -276,6 +327,17 @@ def test_topk_graph_replays_live_visibility_and_scores(gfx938, width):
 
         visible.copy_(device_int([0, width], gfx938))
         score[1, width - 10] = torch.nan
+        graph.replay()
+        check_topk(out, score, visible, 1, 9)
+
+        # Move the NaN into the forced tail. A single negative score must
+        # switch key conversion on replay without changing the zero tie.
+        visible.copy_(device_int([131, width - 1], gfx938))
+        score[0, 0] = torch.nan
+        score[0, 1] = -1.0
+        score[0, 2] = -0.0
+        score[0, 121] = torch.inf
+        score[0, 122:] = torch.nan
         graph.replay()
         check_topk(out, score, visible, 1, 9)
 

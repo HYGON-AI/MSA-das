@@ -1,6 +1,6 @@
 #include <hip/hip_runtime.h>
 
-#include "msa2_stage3_launch.h"
+#include "../common/msa2_stage3_launch.h"
 
 namespace msa2_stage3 {
 namespace {
@@ -13,14 +13,19 @@ static_assert(kVDim == kColumns * kWave && kHeads % kWaves == 0);
 template<int Splits>
 __global__ __launch_bounds__(kWave * kWaves) void combine_kernel(
     const float* partial_o, const float* partial_lse, c10::BFloat16* out, float* lse) {
-    const int64_t row = blockIdx.x;
-    const int head = blockIdx.y * kWaves + threadIdx.x / kWave;
+    const int64_t row = blockIdx.y;
+    const int head = blockIdx.x * kWaves + threadIdx.x / kWave;
     const int lane = threadIdx.x % kWave;
     const int64_t input_head = row * Splits * kHeads + head;
     const int64_t output_head = row * kHeads + head;
-    const float raw_lse = partial_lse[input_head + (lane % Splits) * kHeads];
-    const float local_lse = isfinite(raw_lse) ? raw_lse : -INFINITY;
-
+    // The same LSE values apply to all 192 columns of this head.
+    // Load them uniformly instead of shuffling weights across a wave.
+    float exponent[Splits];
+    #pragma unroll
+    for (int i = 0; i < Splits; ++i) {
+        const float l = partial_lse[input_head + i * kHeads];
+        exponent[i] = isfinite(l) ? l : -INFINITY;
+    }
     // One wave owns one head. Issue the independent, coalesced FP32 loads
     // before the LSE reduction so the split loop has no dependent loads.
     const float* parts = partial_o + input_head * kVDim + lane;
@@ -32,23 +37,26 @@ __global__ __launch_bounds__(kWave * kWaves) void combine_kernel(
             values[s][d] = parts[s * kHeads * kVDim + d * kWave];
     }
 
-    float maximum = local_lse;
+    float maximum = exponent[0];
     #pragma unroll
-    for (int delta = Splits / 2; delta > 0; delta /= 2)
-        maximum = fmaxf(maximum, __shfl_xor(maximum, delta, Splits));
+    for (int i = 1; i < Splits; ++i) maximum = fmaxf(maximum, exponent[i]);
     const bool live = maximum != -INFINITY;
-    const float weight = exp2f((local_lse - (live ? maximum : 0.0f)) * kLog2E);
-    float sum = weight;
+    // Preserve the original XOR reduction order and the FP32 weights.
+    float sums[Splits];
     #pragma unroll
-    for (int delta = Splits / 2; delta > 0; delta /= 2)
-        sum += __shfl_xor(sum, delta, Splits);
-    const float normalized = weight / (live ? sum : 1.0f);
+    for (int i = 0; i < Splits; ++i)
+        sums[i] = exponent[i] = exp2f((exponent[i] - (live ? maximum : 0.0f)) * kLog2E);
+    #pragma unroll
+    for (int delta = Splits / 2; delta > 0; delta /= 2) {
+        #pragma unroll
+        for (int i = 0; i < delta; ++i) sums[i] += sums[i + delta];
+    }
+    const float sum = sums[0];
 
     float output[kColumns]{};
     #pragma unroll
     for (int s = 0; s < Splits; ++s) {
-        // All subgroups calculated the same weights. Broadcast from the first.
-        const float w = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(normalized), s));
+        const float w = exponent[s] / (live ? sum : 1.0f);
         #pragma unroll
         for (int d = 0; d < kColumns; ++d) {
             // Empty or underflowed splits can contain NaNs in partial_o.
@@ -66,7 +74,7 @@ __global__ __launch_bounds__(kWave * kWaves) void combine_kernel(
 void launch_combine(
     const float* partial_o, const float* partial_lse, c10::BFloat16* out, float* lse,
     int rows, int splits, hipStream_t stream) {
-    const dim3 grid(rows, kHeads / kWaves);
+    const dim3 grid(kHeads / kWaves, rows);
     constexpr int threads = kWave * kWaves;
     switch (splits) {
         case 1: combine_kernel<1><<<grid, threads, 0, stream>>>(partial_o, partial_lse, out, lse); break;

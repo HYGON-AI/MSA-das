@@ -138,7 +138,8 @@ struct Msa128Fp8V2Stream {
     }
 
     __forceinline__ __device__ void issue(int pos) const {
-        if (pos >= total_loads) return;
+        // Only the first N_SLOTS loads can come from the previous tile.
+        if (pos % LOADS_PER_BLOCK < N_SLOTS && pos >= total_loads) return;
         const int b = pos / LOADS_PER_BLOCK;
         const int j = pos % LOADS_PER_BLOCK;
         const bool is_k = j < 8;
@@ -158,6 +159,12 @@ struct Msa128Fp8V2Stream {
     // pos may stay in flight. Steady state that is N_SLOTS-1 loads; in the last
     // block the stream runs dry.
     __forceinline__ __device__ void wait_for(int pos) const {
+        if constexpr (N_SLOTS == 2) {
+            if (pos % LOADS_PER_BLOCK != LOADS_PER_BLOCK - 1) {
+                msa128_fp8_v2_wait_vm(1);
+                return;
+            }
+        }
         int after = total_loads - 1 - pos;
         msa128_fp8_v2_wait_vm(after < N_SLOTS - 1 ? after : N_SLOTS - 1);
     }

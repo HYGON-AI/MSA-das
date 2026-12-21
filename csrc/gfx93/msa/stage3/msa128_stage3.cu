@@ -229,6 +229,16 @@ bool prefill(const PrefillArgs& args) {
     if (is_fp8) {
         run_msa128_fp8_prefill_64x4_dispatch<BFloat16>(params, stream);
     } else {
+        // A single KV head is shared by all four groups of 16 Q heads.
+        // Reuse the same masked prefill path without materializing copies.
+        if (params.h_k == 1) {
+            params.h_k = 4;
+            params.ngroups = 16;
+            params.h_h_k_ratio = 0;
+            params.k_head_stride = 0;
+            params.v_head_stride = 0;
+            params.sparse_indices_head_stride = 0;
+        }
         run_msa128_prefill_nopage_64_dispatch<BFloat16>(params, stream);
     }
     const auto error = hipGetLastError();
@@ -275,9 +285,8 @@ decode(DecodeArgs& args,
     auto opts = args.q.options().dtype(at::kBFloat16);
 
     at::Tensor out = torch::empty({b, s_q, static_cast<int64_t>(h_q), d_v}, opts);
-    // MSA decode returns lse as [b, h_q, s_q]; the kernel writes rows of s_q.
-    // The kernels and the combine pass index lse as [b, s_q, h_q]; the public
-    // API returns [b, h_q, s_q], so the result is transposed at the end.
+    // Single-split kernels write [B, S, H]. Combine writes the final
+    // contiguous [B, H, S] order into the same sized allocation.
     at::Tensor lse_bsh = torch::empty({b, s_q, h_q}, opts.dtype(at::kFloat));
 
     // MSA decode packs all h_q heads of one token into the seq dimension, so the
@@ -425,7 +434,7 @@ decode(DecodeArgs& args,
         combine_params.lse = lse_bsh.data_ptr<float>();
         combine_params.out = out.data_ptr();
         combine_params.stride_lse_b = static_cast<int>(lse_bsh.stride(0));
-        combine_params.stride_lse_s_q = static_cast<int>(lse_bsh.stride(1));
+        combine_params.stride_lse_s_q = 1;
         combine_params.stride_o_b = static_cast<int>(out.stride(0));
         combine_params.stride_o_s_q = static_cast<int>(out.stride(1));
         combine_params.stride_o_h_q = static_cast<int>(out.stride(2));
@@ -446,13 +455,10 @@ decode(DecodeArgs& args,
         combine_params.seqlens_k_ptr = nullptr;
         combine_params.partition_block_nums = 0;
         run_msa128_combine_kernel<hytlass::bfloat16_t>(combine_params);
-        // Combine writes +inf when every split LSE is -inf; a fully masked Q
-        // must surface -inf, the same as the single-split writers.
-        lse_bsh.masked_fill_(lse_bsh == std::numeric_limits<float>::infinity(),
-                             -std::numeric_limits<float>::infinity());
     }
 
-    at::Tensor lse = lse_bsh.transpose(1, 2).contiguous();
+    at::Tensor lse = dst.num_splits > 1 ? lse_bsh.view({b, h_q, s_q})
+                                        : lse_bsh.transpose(1, 2).contiguous();
 
     const auto error = hipGetLastError();
     TORCH_CHECK(error == hipSuccess, "MSA128 Stage3 decode launch failed: ",

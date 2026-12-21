@@ -158,6 +158,10 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_fp8(con
                                      + token_of_warp * int64_t(params.o_row_stride);
         const int row_offset_lse_token = bidb * params.seqlen_q
                                        + token_of_warp * (params.ngroups * params.h_k);
+        if (warp_active && lane_id < WARP_M && params.scores_max_ptr != nullptr) {
+            const int head = kv_head * WARP_M + lane_id;
+            params.scores_max_ptr[row_offset_lse_token + head] = scores_max[0].f32[0] * scale_softmax;
+        }
         if (warp_active && params.softmax_lse_ptr != nullptr) {
             prefill_mla_epilogue_store_lse<WARP_M, /*Is_even_MN=*/true, false, Is_Interleave, ElementAccum, vec_Accum<ElementAccum>, 1>(
                 lse, params.softmax_lse_ptr, row_offset_lse_token, kv_head, lane_id, 0, kBlockM);
@@ -198,8 +202,6 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
         const int token_of_warp = warp_active ? token_raw : (s_q_total - 1);
 
         extern __shared__ int8_t msa_fp8_prefill_v2_smem[];
-        constexpr int real_topk = 2048;
-        const int n_block_max = real_topk / kBlockN;
 
         const int* index_ptr = params.sparse_indices
             + bidb * params.sparse_indices_batch_stride
@@ -221,7 +223,6 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
                                   + static_cast<uint64_t>(kv_head * params.v_head_stride));
         st.k_stride = params.k_row_stride;
         st.v_stride = params.v_row_stride;
-        st.total_loads = n_block_max * Msa128Fp8V2Stream<N_SLOTS>::LOADS_PER_BLOCK;
         msa128_fp8_v2_build_group_meta<NeedIndexGuard>(
             index_ptr, params.seqlen_k, st.meta_idx0, st.meta_nvalid);
 
@@ -252,10 +253,15 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
         union_vec16_fp8 q_reg[2];
         msa128_fp8_v2_prefetch_q(q_addr, msa_fp8_prefill_v2_smem, q_reg,
                                  st.warp_lds_bytes, params.q_head_stride);
+        const unsigned long long live = __ballot(st.meta_nvalid != 0);
+        // Only drop the empty suffix. Interior empty groups still run
+        // the masked path, including the all-empty row's first tile.
+        const int tiles = live ? (64 - __clzll(live) + 3) / 4 : 1;
+        st.total_loads = tiles * Msa128Fp8V2Stream<N_SLOTS>::LOADS_PER_BLOCK;
         st.prologue();
 
         const unsigned long long full_groups = __ballot(st.meta_nvalid == 32);
-        for (int n_block = 0; n_block < n_block_max; ++n_block) {
+        for (int n_block = 0; n_block < tiles; ++n_block) {
             const bool block_full = ((full_groups >> (4 * n_block)) & 0xfULL) == 0xfULL;
             BOOL_SWITCH(block_full, FullBlock, [&] {
                 vec4_Accum<ElementAccum> s_reg[kBlockN / 32][2];
@@ -289,6 +295,11 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
                                      + token_of_warp * int64_t(params.o_row_stride);
         const int row_offset_lse_token = bidb * params.seqlen_q
                                        + token_of_warp * (params.ngroups * params.h_k);
+        if (warp_active && lane_id < WARP_M && params.scores_max_ptr != nullptr) {
+            const int head = kv_head * WARP_M + lane_id;
+            params.scores_max_ptr[row_offset_lse_token + head] =
+                scores_max[0].f32[0] * scale_softmax;
+        }
         if (warp_active && params.softmax_lse_ptr != nullptr) {
             prefill_mla_epilogue_store_lse<WARP_M, /*Is_even_MN=*/true, false, Is_Interleave, ElementAccum, vec_Accum<ElementAccum>, 1>(
                 lse, params.softmax_lse_ptr, row_offset_lse_token, kv_head, lane_id, 0, kBlockM);
@@ -512,11 +523,11 @@ __global__ void __launch_bounds__(256, 1) msa_decode_nopage_64_h4_splitkv_fp8(co
             warp_active = (token_raw < s_q_total);
             query_idx = warp_active ? token_raw : (s_q_total - 1);
         } else {
-            // Original mapping: grid.y is the split alone, warp == kv_head.
-            const int m_block = blockIdx.x;
+            // A split uses one four-head block or two two-head blocks.
+            const int m_block = blockDim.x == 128 ? blockIdx.x / 2 : blockIdx.x;
             if (m_block * kBlockM >= params.seqlen_q) return;
             split_id = blockIdx.y;
-            kv_head = warp_id;
+            kv_head = warp_id + (blockDim.x == 128 ? (blockIdx.x % 2) * 2 : 0);
             query_idx = m_block;
             warp_active = true;
         }

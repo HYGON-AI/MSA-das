@@ -698,64 +698,45 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
     int k_lds_base = reinterpret_cast<size_t>(k_lds);
     int* index_warp = index_lds_base + warp_id * INDEX_H_STRIDE;
 
-    // half_id 0: headdim[0:64]  (upper); half_id 1: headdim[64:128] (lower).
-    // Four corners of the 64x32 half, all written into this warp's own slot:
-    //   n_part 0/1 = N[0:16]/[16:32], h_part 0/1 = two 32-dim strips inside the 64.
-    auto issue_own_half = [&](int i_group, int half_id) {
+    // Each wave owns two 16-token x 64-dimension panels in LDS.
+    // Drain a panel to VGPRs, then replace it while computing its QK.
+    constexpr int panels = 4 * N_GROUPS;
+    auto issue = [&](int pos) {
+        const int g = N_GROUPS - 1 - pos / 4;
+        const int half = (pos / 2) % 2;
+        const int slot = pos % 2;
+        const int idx = flash::msa128_nonneg_index(
+            index_warp[n_loop * kBlockN + g * 32 + slot * 16 + tid / 4]);
+        const int lane_dword = ((4 - (tid / 8) % 4 + tid % 4) % 4) * 4;
+        const int voff = lane_dword + idx * seqlen_k_stride * ELEMENT_BYTES / 4
+                       + k_head_stride * ELEMENT_BYTES / 4;
         #pragma unroll
-        for (int n_part = 0; n_part < 2; ++n_part) {
-            int idx_raw = index_warp[(n_loop * kBlockN) + i_group * 32 + n_part * 16 + (tid / 4)];
-            int idx = flash::msa128_nonneg_index(idx_raw);
-            int lane_dword = ((4 - (tid / 8) % 4) * 4 + tid % 4 * 4) % 16;
-            int g_offset_v = lane_dword
-                           + idx * seqlen_k_stride * ELEMENT_BYTES / 4
-                           + k_head_stride * ELEMENT_BYTES / 4;
-            #pragma unroll
-            for (int h_part = 0; h_part < 2; ++h_part) {
-                int g_offset_s = half_id * 32 + h_part * 16;
-                int lds_offset = __builtin_amdgcn_readfirstlane(
-                    (warp_id * SLOT_ELEMS
-                     + n_part * PANEL_ELEMS
-                     + h_part * 32 * 16) * ELEMENT_BYTES / 4);
-                inline_buffer_load_dwordx4_lds(k_lds, k_ptr_base, lds_offset, g_offset_s, g_offset_v);
-            }
+        for (int h = 0; h < 2; ++h) {
+            const int off = (warp_id * SLOT_ELEMS + slot * PANEL_ELEMS + h * 32 * 16)
+                          * ELEMENT_BYTES / 4;
+            inline_buffer_load_dwordx4_lds(k_lds, k_ptr_base, off, half * 32 + h * 16, voff);
         }
     };
-
-    auto mma_half = [&](int i_group, int q_base /*0 for upper, 2 for lower*/) {
+    issue(0);
+    issue(1);
+    #pragma unroll
+    for (int pos = 0; pos < panels; ++pos) {
+        const int g = N_GROUPS - 1 - pos / 4;
+        const int half = (pos / 2) % 2;
+        const int slot = pos % 2;
+        flash::wait_buffer_data_arrived<false>(pos == panels - 1 ? 0 : 2);
+        const int addr = k_lds_base + warp_id * SLOT_BYTES + slot * PANEL_BYTES;
+        DS_READ_MATRIX_32X32_B16(addr, k_reg[0].f16, k_reg[1].f16, true);
+        flash::wait_lds_data_arrived<false>(0);
+        if (pos + 2 < panels) issue(pos + 2);
         #pragma unroll
-        for (int n_part = 0; n_part < 2; ++n_part) {
-            int k_lds_load_offset = k_lds_base + warp_id * SLOT_BYTES + n_part * PANEL_BYTES;
-            DS_READ_MATRIX_32X32_B16(k_lds_load_offset, k_reg[0].f16, k_reg[1].f16, true);
-            flash::wait_lds_data_arrived<false>(1);
+        for (int h = 0; h < 2; ++h) {
             #pragma unroll
-            for (int min_tile_k = 0; min_tile_k < 2; ++min_tile_k) {
-                s_reg[i_group][n_part].f32 = mmac_4interleave<Element, ElementAccum>(
-                    q_reg[q_base].f16x4[min_tile_k],
-                    k_reg[0].f16x4[min_tile_k],
-                    s_reg[i_group][n_part].f32);
-            }
-            flash::wait_lds_data_arrived<false>(0);
-            #pragma unroll
-            for (int min_tile_k = 0; min_tile_k < 2; ++min_tile_k) {
-                s_reg[i_group][n_part].f32 = mmac_4interleave<Element, ElementAccum>(
-                    q_reg[q_base + 1].f16x4[min_tile_k],
-                    k_reg[1].f16x4[min_tile_k],
-                    s_reg[i_group][n_part].f32);
+            for (int k = 0; k < 2; ++k) {
+                s_reg[g][slot].f32 = mmac_4interleave<Element, ElementAccum>(
+                    q_reg[half * 2 + h].f16x4[k], k_reg[h].f16x4[k], s_reg[g][slot].f32);
             }
         }
-    };
-
-    for (int i = N_GROUPS - 1; i >= 0; i--) {
-        // Upper headdim half [0:64] for all 4 tokens -> wait -> MMA with q_reg[0,1].
-        issue_own_half(i, /*half_id=*/0);
-        flash::wait_buffer_data_arrived<true>(0);
-        mma_half(i, /*q_base=*/0);
-
-        // Lower headdim half [64:128] overwrites the same 16KB -> wait -> MMA with q_reg[2,3].
-        issue_own_half(i, /*half_id=*/1);
-        flash::wait_buffer_data_arrived<true>(0);
-        mma_half(i, /*q_base=*/2);
     }
 
     {

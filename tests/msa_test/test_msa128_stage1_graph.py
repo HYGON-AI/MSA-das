@@ -1,19 +1,16 @@
 """Stage1 graph capture and replay regression tests for gfx938.
 
-Run with python3 tests/msa_test/test_msa128_stage1_graph.py after rebuilding msa.
+From this script's directory, run python3 test_msa128_stage1_graph.py.
 """
-
-# Keep standalone scripts able to import MSA and shared test helpers.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[0]),
-                  str(_Path(__file__).resolve().parents[1])]
-
 
 import gc
 import functools
 import os
 import unittest
+
+from msa_test_utils import setup_test_paths
+
+setup_test_paths()
 
 try:
     import torch
@@ -222,6 +219,38 @@ class Stage1GraphTests(unittest.TestCase):
 
     def test_cuda_paged_lengths_cross_page_and_work_boundaries(self):
         self.run_dynamic_lengths(paged=True)
+
+    def test_verify_non_monotone_bounds_across_scan_iterations(self):
+        import msa
+
+        # A leading empty request and requests on both sides of the 64-lane
+        # scan boundary exercise repeated and carried work prefixes.
+        batch = 67
+        q_lens = torch.zeros(batch, device="cuda", dtype=torch.int32)
+        kv_lens = torch.zeros_like(q_lens)
+        q = torch.randn((16, 4, 128), device="cuda", dtype=torch.bfloat16)
+        k = torch.randn((2048, 1, 128), device="cuda", dtype=q.dtype)
+        ends = torch.zeros(q.size(0), device="cuda", dtype=torch.int32)
+        graph, out = self.capture(lambda: msa.msa128_stage1_page_max(
+            q, k, q_lens, kv_lens, k_end=ends, max_kv_len=1024,
+            is_prefill=False, is_verify=True))
+        for first, second in ((2, 63), (63, 64), (64, 66)):
+            q_lengths = [0] * batch
+            kv_lengths = [0] * batch
+            q_lengths[first], q_lengths[second] = 8, 7
+            kv_lengths[first], kv_lengths[second] = 1024, 641
+            q_lens.copy_(torch.tensor(q_lengths, device="cuda", dtype=torch.int32))
+            kv_lens.copy_(torch.tensor(kv_lengths, device="cuda", dtype=torch.int32))
+            ends.copy_(torch.tensor([1024, 129, 256, 31, 511, 32, 3, 0,
+                                     641, 0, 1, 129, 64, 44, 3, 0],
+                                    device="cuda", dtype=torch.int32))
+            graph.replay()
+            ref = reference_scores(q, k, q_lengths, kv_lengths, out.shape, key_end=ends)
+            self.assert_scores(out, ref)
+        q_lens.zero_()
+        kv_lens.zero_()
+        graph.replay()
+        self.assertTrue(torch.isneginf(out).all().item())
 
     def test_cpu_lengths_with_capacity(self):
         query = torch.randn((4, 4, 128), device="cuda", dtype=torch.bfloat16)

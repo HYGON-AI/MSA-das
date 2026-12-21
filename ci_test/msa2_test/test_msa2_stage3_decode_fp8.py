@@ -1,0 +1,273 @@
+"""Standalone gfx938 MSA2 Q8KV8 decode, verify, and split-KV correctness tests."""
+
+import pytest
+import torch
+
+from stage1_fp8_reference import BF16, FP8, device_int, gfx938, offsets
+from stage3_fp8_reference import (
+    check_attention_fp8_protocol, check_result, check_stage1_stage2_stage3_chain,
+    paged_kv, reference_attention, scale_tensors,
+)
+from suite_entry import run_correctness_file
+
+
+@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+def test_decode_fp8_paged_and_flat(gfx938, splits):
+    check_attention_fp8_protocol(gfx938, prefill=False, splits=splits)
+
+
+def test_decode_split_policy(gfx938):
+    from msa import msa2_stage3_num_splits as choose
+
+    assert choose(0, 0) == 1
+    assert choose(16, 1) == 4 and choose(17, 1) == 1
+    assert choose(11, 1) == choose(11, 11) == 8
+    assert choose(12, 1) == choose(44, 4) == 4
+    assert choose(45, 5) == choose(56, 7) == 2
+    assert choose(57, 19) == choose(512, 32) == 1
+    assert [choose(1, 1, k) for k in (0, 128, 256, 512, 1024, 16384)] == [1, 1, 2, 4, 8, 8]
+    assert choose(16, 16, 512) == choose(32, 32, 1024) == 1
+    for args in ((1, 0, 128), (-1, 1, 128), (1, 1, -1)):
+        with pytest.raises(RuntimeError):
+            choose(*args)
+
+
+@pytest.mark.parametrize(("batch", "q_len", "kv_len", "splits"), [
+    (1, 1, 2048, 8), (4, 3, 2048, 4), (3, 15, 2048, 2), (4, 16, 2048, 1),
+    (2, 1, 129, 2), (4, 1, 512, 4), (16, 1, 512, 1),
+])
+def test_decode_auto_split(gfx938, batch, q_len, kv_len, splits):
+    from msa import msa2_stage3_attention_fp8
+
+    rows = batch * q_len
+    gen = torch.Generator().manual_seed(938)
+    q = torch.randn((rows, 128, 256), generator=gen).to(FP8).to(gfx938)
+    kv = [torch.randn((kv_len, 256), generator=gen) for _ in range(batch)]
+    cache, pages = paged_kv(kv, gfx938, gen)
+    flat = torch.cat(kv).unsqueeze(1).to(FP8).to(gfx938)
+    ids = torch.arange(128, device=gfx938, dtype=torch.int32).repeat(rows, 1)
+    counts = device_int([(kv_len + 15) // 16] * rows, gfx938)
+    scales = scale_tensors((1.0, 1.0, 0.5, 128.0), gfx938)
+    args = (ids, counts, offsets([q_len] * batch, gfx938), device_int([kv_len] * batch, gfx938), *scales[:3])
+    kwargs = dict(page_table=pages, p_scale=scales[3], return_lse=True)
+    expected = msa2_stage3_attention_fp8(q, cache, *args, **kwargs, num_splits=splits)
+    # Exercise the default with internal workspace, and explicit zero with caller buffers.
+    actual = msa2_stage3_attention_fp8(q, cache, *args, **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    parts = {}
+    if splits > 1:
+        parts["partial_o"] = torch.empty((rows, splits, 128, 192), device=gfx938)
+        parts["partial_lse"] = torch.empty((rows, splits, 128), device=gfx938)
+    actual = msa2_stage3_attention_fp8(
+        q, flat, *args, kv_indptr=offsets([kv_len] * batch, gfx938), p_scale=scales[3],
+        num_splits=0, return_lse=True, **parts,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="partial_lse|split buffers"):
+        msa2_stage3_attention_fp8(q, cache, *args, **kwargs, partial_lse=torch.empty((rows, 1, 128), device=gfx938))
+    with pytest.raises(RuntimeError, match="num_splits"):
+        msa2_stage3_attention_fp8(q, cache, *args, **kwargs, num_splits=3)
+
+
+@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+def test_decode_head_tile_boundary(gfx938, splits):
+    from msa import msa2_stage3_attention_fp8
+
+    # Append one request to switch the same prefix from BM64 to BM128.
+    limit = torch.cuda.get_device_properties(gfx938).multi_processor_count // max(2, splits)
+    rows = limit + 1
+    gen = torch.Generator().manual_seed(938)
+    q = torch.randn((rows, 128, 256), generator=gen).to(FP8)
+    kv = torch.randn((2192, 256), generator=gen).to(FP8).float()
+    cache, pages = paged_kv([kv], gfx938, gen)
+    pages = pages.expand(rows, -1).contiguous()
+    seq = [len(kv) - i % 16 for i in range(rows)]
+    ids = torch.full((rows, 128), -1, dtype=torch.int32)
+    counts = torch.full((rows,), 128, dtype=torch.int32)
+    counts[limit - 4:limit] = torch.tensor([127, 65, 9, 0])
+    for i, length in enumerate(seq):
+        count = int(counts[i])
+        if count:
+            frontier = (length - 1) // 16
+            ids[i, :count - 1] = torch.randperm(frontier, generator=gen)[:count - 1]
+            ids[i, count - 1] = frontier
+    # Include a skipped interior tile and a hole across the 64-slot boundary.
+    ids[limit - 5, 40:48] = -1
+    ids[limit - 4, 63:65] = -1
+    scales = (0.75, 1.0, 0.5, 96.25, 1 / 16)
+    qs, ks, vs, ps = scale_tensors(scales[:4], gfx938)
+    q_gpu, ids_gpu, counts_gpu = q.to(gfx938), ids.to(gfx938), counts.to(gfx938)
+
+    def attend(n):
+        parts = {}
+        if splits > 1:
+            # The API accepts contiguous FP32 buffers with a four-byte offset.
+            storage = torch.full((n * splits * 128 * 192 + 2,), -3.0, device=gfx938)
+            parts["partial_o"] = storage[1:-1].view(n, splits, 128, 192)
+            parts["partial_lse"] = torch.full((n, splits, 128), torch.nan, device=gfx938)
+        out, lse = msa2_stage3_attention_fp8(
+            q_gpu[:n], cache, ids_gpu[:n], counts_gpu[:n], offsets([1] * n, gfx938),
+            device_int(seq[:n], gfx938), qs, ks, vs, p_scale=ps, page_table=pages[:n],
+            num_splits=splits, return_lse=True, **parts,
+        )
+        if splits > 1:
+            assert storage[0].item() == storage[-1].item() == -3.0
+        return out, lse, *parts.values()
+
+    small, large = attend(limit), attend(rows)
+    for a, b in zip(small, large):
+        torch.testing.assert_close(a, b[:-1], rtol=0, atol=0)
+    sample = slice(limit - 5, limit)
+    expected = reference_attention(
+        q[sample].float(), [kv] * 5, ids[sample], counts[sample], [1] * 5, seq[sample], scales, splits,
+    )
+    check_result(tuple(x[sample] for x in small[:2]), *expected)
+    if splits > 1:
+        torch.testing.assert_close(small[2][sample].cpu(), expected[0], rtol=0.02, atol=0.012)
+        torch.testing.assert_close(small[3][sample].cpu(), expected[1], rtol=2e-6, atol=2e-4)
+
+
+@pytest.mark.parametrize("splits", [0, 4])
+def test_decode_graph_replay(gfx938, splits):
+    from msa import msa2_stage3_attention_fp8
+
+    q = torch.zeros((1, 128, 256), device=gfx938).to(FP8)
+    values = torch.full((2, 128, 256), torch.nan)
+    values[1, 0] = torch.arange(256).float() / 16
+    values[1, 1] = 3.0
+    kv = values.to(FP8).to(gfx938)
+    scale = scale_tensors((1.0, 1.0, 0.5), gfx938)
+    ids = torch.zeros((1, 128), device=gfx938, dtype=torch.int32)
+    count = device_int([1], gfx938)
+    cu = offsets([1], gfx938)
+    seq = device_int([1], gfx938)
+    # Auto sees four pages of capacity even as the live length changes on the device.
+    pages = device_int([[1, -1, -1, -1]] if splits == 0 else [[1]], gfx938)
+    output = torch.empty((1, 128, 192), dtype=BF16, device=gfx938)
+    lse = torch.empty((1, 128), device=gfx938)
+    partial_o = torch.empty((1, 4, 128, 192), device=gfx938)
+    partial_lse = torch.empty((1, 4, 128), device=gfx938)
+
+    def launch():
+        return msa2_stage3_attention_fp8(
+            q, kv, ids, count, cu, seq, *scale, page_table=pages, num_splits=splits, return_lse=True,
+            out=output, out_lse=lse, partial_o=partial_o, partial_lse=partial_lse,
+        )
+
+    with torch.cuda.device(gfx938):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            returned = launch()
+        torch.cuda.current_stream().wait_stream(stream)
+        assert returned[0].data_ptr() == output.data_ptr() and returned[1].data_ptr() == lse.data_ptr()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            launch()
+        graph.replay()
+        expected_v = values[1, 0, 64:].to(FP8).float()
+        torch.testing.assert_close(output.cpu(), (expected_v * 0.5).to(BF16).expand_as(output))
+        assert torch.count_nonzero(lse.cpu()) == 0
+
+        seq.fill_(2)
+        graph.replay()
+        expected_v = (expected_v + 3.0) * 0.25
+        torch.testing.assert_close(output.cpu(), expected_v.to(BF16).expand_as(output))
+        torch.testing.assert_close(lse.cpu(), torch.full((1, 128), torch.log(torch.tensor(2.0))))
+
+        zeroed, current_lse = msa2_stage3_attention_fp8(
+            q, kv, ids, count, cu, seq, *scale, p_scale=torch.zeros_like(scale[0]),
+            page_table=pages, return_lse=True,
+        )
+        assert torch.count_nonzero(zeroed).item() == 0
+        torch.testing.assert_close(current_lse, lse)
+
+        count.zero_()
+        graph.replay()
+        assert torch.count_nonzero(output).item() == 0 and torch.isneginf(lse).all().item()
+
+
+def test_decode_graph_ragged_full_topk(gfx938):
+    from msa import msa2_stage3_attention_fp8
+
+    # R == B throughout replay, even when one request owns both queries.
+    gen = torch.Generator().manual_seed(938)
+    q = torch.randn((2, 128, 256), generator=gen).to(FP8)
+    kv = [torch.randn((2048, 256), generator=gen).to(FP8).float() for _ in range(2)]
+    cache, pages = paged_kv(kv, gfx938, gen)
+    ids = torch.arange(128, dtype=torch.int32).repeat(2, 1)
+    counts = device_int([128, 128], gfx938)
+    cu = offsets([1, 1], gfx938)
+    seq = device_int([2048, 2048], gfx938)
+    scales = (1.0, 1.0, 0.5, 128.0, 1 / 16)
+    qs, ks, vs, ps = scale_tensors(scales[:4], gfx938)
+    args = (q.to(gfx938), cache, ids.to(gfx938), counts, cu, seq, qs, ks, vs)
+    partial_o = torch.empty((2, 8, 128, 192), device=gfx938)
+    partial_lse = torch.empty((2, 8, 128), device=gfx938)
+
+    def launch():
+        return msa2_stage3_attention_fp8(
+            *args, p_scale=ps, page_table=pages, return_lse=True, num_splits=8,
+            partial_o=partial_o, partial_lse=partial_lse,
+        )
+
+    with torch.cuda.device(gfx938):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            launch()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            actual = launch()
+        # Switch between aligned Top128, a causal tail, and a short ID list.
+        for lengths, seq_lens, valid in (
+            ([1, 1], [2048, 2048], [128, 128]),
+            ([0, 2], [0, 2048], [128, 128]),
+            ([1, 1], [2048, 2032], [128, 127]),
+        ):
+            cu.copy_(offsets(lengths, gfx938))
+            seq.copy_(device_int(seq_lens, gfx938))
+            counts.copy_(device_int(valid, gfx938))
+            graph.replay()
+            expected = reference_attention(q.float(), kv, ids, valid, lengths, seq_lens, scales, 8)
+            check_result(actual, *expected)
+            torch.testing.assert_close(partial_o.cpu(), expected[0], rtol=0.02, atol=0.012)
+            torch.testing.assert_close(partial_lse.cpu(), expected[1], rtol=2e-6, atol=2e-4)
+
+
+@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+def test_combine_fp8_partial_extremes(gfx938, splits):
+    from msa import msa2_stage3_combine_fp8
+
+    gen = torch.Generator().manual_seed(813)
+    o = torch.randn((3, splits, 128, 192), generator=gen)
+    lse = torch.randn((3, splits, 128), generator=gen)
+    lse[0] += 10000.0
+    lse[1, 1:] = -torch.inf
+    lse[1, 0, ::2] = -torch.inf
+    lse[2] = -torch.inf
+    lse[2, 0, ::3] = torch.nan
+    lse[2, 0, 1::3] = torch.inf
+    o[~torch.isfinite(lse)] = torch.nan
+    partial = torch.empty(o.numel() + 1, device=gfx938)[1:].view_as(o).copy_(o)
+    output = torch.empty((3, 128, 192), device=gfx938, dtype=BF16)
+    out_lse = torch.empty((3, 128), device=gfx938)
+    if splits > 1:
+        # A finite but tiny log-weight also rounds to zero in FP32.
+        lse[0, -1] = -10000.0
+        partial[0, -1] = torch.nan
+    actual = msa2_stage3_combine_fp8(
+        partial, lse.to(gfx938), return_lse=True, out=output, out_lse=out_lse,
+    )
+    assert actual[0].data_ptr() == output.data_ptr() and actual[1].data_ptr() == out_lse.data_ptr()
+    check_result(actual, o, lse)
+
+
+@pytest.mark.parametrize("splits", [0, 4])
+def test_decode_stage1_stage2_stage3_chain(gfx938, splits):
+    check_stage1_stage2_stage3_chain(gfx938, prefill=False, splits=splits)
+
+
+if __name__ == "__main__":
+    run_correctness_file(__file__)

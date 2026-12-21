@@ -24,19 +24,37 @@ struct Append {
 #pragma float_control(precise, on, push)
 #pragma clang fp contract(off)
 
-__device__ __forceinline__ float wave_sum(float value) {
+template<int Xor>
+__device__ __forceinline__ float exchange(float v) {
+    if constexpr (Xor == 32) return __shfl_xor(v, 32, kWaveSize);
+    else return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x1f | (Xor << 10)));
+}
+
+// Interleave the four independent reductions at each level, preserving
+// the XOR tree and the original FP32 addition order for each token.
+template<int Xor, int N>
+__device__ __forceinline__ void add_lanes(float (&values)[N]) {
     #pragma unroll
-    for (int offset = kWaveSize / 2; offset > 0; offset /= 2) {
-        value = value + __shfl_xor(value, offset, kWaveSize);
+    for (int j = 0; j < N; ++j) {
+        if constexpr (Xor == 1) {
+            asm volatile("s_nop 1\n\tv_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
+                         : "+v"(values[j]));
+        } else if constexpr (Xor == 2) {
+            asm volatile("s_nop 1\n\tv_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf"
+                         : "+v"(values[j]));
+        } else {
+            values[j] += exchange<Xor>(values[j]);
+        }
     }
-    return value;
 }
 
 __device__ __forceinline__ float wave_amax(float value) {
-    #pragma unroll
-    for (int offset = kWaveSize / 2; offset > 0; offset /= 2) {
-        value = fmaxf(value, __shfl_xor(value, offset, kWaveSize));
-    }
+    value = fmaxf(value, exchange<32>(value));
+    value = fmaxf(value, exchange<16>(value));
+    value = fmaxf(value, exchange<8>(value));
+    value = fmaxf(value, exchange<4>(value));
+    asm volatile("s_nop 1\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "+v"(value));
+    asm volatile("s_nop 1\n\tv_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "+v"(value));
     return value;
 }
 
@@ -66,7 +84,17 @@ __device__ __forceinline__ void pool_and_quantize(
         const auto* token = append.row(first + j);
         low[j] = static_cast<float>(token[lane]);
         high[j] = static_cast<float>(token[lane + kWaveSize]);
-        logits[j] = wave_sum(low[j] * probe_low + high[j] * probe_high) * kPoolScale;
+        logits[j] = low[j] * probe_low + high[j] * probe_high;
+    }
+    add_lanes<32>(logits);
+    add_lanes<16>(logits);
+    add_lanes<8>(logits);
+    add_lanes<4>(logits);
+    add_lanes<2>(logits);
+    add_lanes<1>(logits);
+    #pragma unroll
+    for (int j = 0; j < kWindow; ++j) {
+        logits[j] *= kPoolScale;
         maximum = fmaxf(maximum, logits[j]);
     }
     // An XOR tree gives the same mathematical sum to every lane. Broadcast
@@ -119,8 +147,8 @@ __device__ __forceinline__ void pool_and_quantize(
 template<int ScaleDim>
 __global__ void stage1_compress_fp8_gfx938(CompressParams p) {
 #if defined(__gfx938__)
-    const int request = blockIdx.x / p.tiles_per_request;
-    const int tile = blockIdx.x % p.tiles_per_request;
+    const int request = p.tiles_per_request == 1 ? blockIdx.x : blockIdx.x / p.tiles_per_request;
+    const int tile = blockIdx.x - request * p.tiles_per_request;
     const int begin = p.offsets[request];
     const int end = p.offsets[request + 1];
     const int past = p.past_lens[request];

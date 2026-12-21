@@ -233,8 +233,10 @@ __forceinline__ __device__ void pv_gemm_prefetch_k_mls_ds_128_128_nopage_64_new_
 
     // Prefetch next K chunk (for QK GEMM in next n_block_loop)
     int abc[1];
-    int index_topk_qk = index_ptr[(((n_loop_real+1) % 16) * 64) + warp_id * 16];
-    int offset_m = index_topk_qk * seqlen_k_stride;
+    // The lookahead can hit a padded -1 even on a large cache.
+    const int index_topk_qk = flash::msa128_nonneg_index(
+        index_ptr[((n_loop_real + 1) % 16) * 64 + warp_id * 16]);
+    const int64_t offset_m = int64_t(index_topk_qk) * seqlen_k_stride;
     auto g_abc = (reinterpret_cast<uint64_t>(k_faker + offset_m)); 
     inline_s_load_dword(abc[0], g_abc, 0); 
 
@@ -456,7 +458,6 @@ __forceinline__ __device__ void pv_gemm_msa128_h4bt_n32_ss_topk2048_fast(
     static_assert (kBlockK == 64 || kBlockK == 128, "MSA128 h4bt n32_ss PV: only kBlockK in {64,128}");
     constexpr int N_GROUPS = kBlockK / 16;
     static_assert (N_GROUPS == 4 || N_GROUPS == 8, "MSA128 h4bt n32_ss PV: N_GROUPS must be 4 or 8");
-    constexpr int N_BLOCKS_IN_INDEX_SLOT = 256 / kBlockK;
 
     constexpr int ELEMENT_BYTES = sizeof(Element);
     constexpr int WARP_K = 16;
@@ -470,116 +471,37 @@ __forceinline__ __device__ void pv_gemm_msa128_h4bt_n32_ss_topk2048_fast(
     int tid = threadIdx.x % 64;
     union_vec4_f16x2<Element> v_reg[2];
 
-    int index_topk[N_GROUPS];
-    #pragma unroll
-    for (int i = 0; i < N_GROUPS; ++i) {
-        index_topk[i] = flash::msa128_nonneg_index(
-            index_ptr[(n_loop_real * kBlockK) + i * 16 + (tid / 4)]);
-    }
-
-    #pragma unroll
-    for (int v_pass = 0; v_pass < 2; ++v_pass) {
-        int g_offset_v = tid % 4 * 4 + index_topk[0] * seqlen_v_stride * ELEMENT_BYTES / 4;
-        flash::wait_all_warp_arrived();
+    auto issue = [&](int pos) {
+        const int slot = pos % 2;
+        const int idx = flash::msa128_nonneg_index(
+            index_ptr[n_loop_real * kBlockK + (pos % N_GROUPS) * 16 + tid / 4]);
+        const int voff = tid % 4 * 4 + idx * seqlen_v_stride * ELEMENT_BYTES / 4;
         #pragma unroll
-        for (int col_part = 0; col_part < 2; ++col_part) {
-            int lds_offset = __builtin_amdgcn_readfirstlane(
-                warp_id * (WARP_V_BYTES / 4) + col_part * 32 * 16 * ELEMENT_BYTES / 4);
-            int g_offset_s = v_pass * 32 + col_part * 16;
-            inline_buffer_load_dwordx4_lds(v_lds, v_ptr, lds_offset, g_offset_s, g_offset_v);
+        for (int h = 0; h < 2; ++h) {
+            const int off = (warp_id * 2 * STAGE_ELEMS + slot * STAGE_ELEMS + h * 32 * 16)
+                          * ELEMENT_BYTES / 4;
+            inline_buffer_load_dwordx4_lds(v_lds, v_ptr, off, (pos / N_GROUPS) * 32 + h * 16, voff);
         }
-
-        int lds_stage_id = 1;
-
-        for (int total_loop = 1; total_loop < N_GROUPS; ++total_loop) {
-            {
-                g_offset_v = tid % 4 * 4 + index_topk[total_loop] * seqlen_v_stride * ELEMENT_BYTES / 4;
-                flash::wait_all_warp_arrived();
-                #pragma unroll
-                for (int col_part = 0; col_part < 2; ++col_part) {
-                    int lds_offset = __builtin_amdgcn_readfirstlane(
-                        (lds_stage_id * STAGE_ELEMS + warp_id * 2 * STAGE_ELEMS + col_part * 32 * 16) * ELEMENT_BYTES / 4);
-                    int g_offset_s = v_pass * 32 + col_part * 16;
-                    inline_buffer_load_dwordx4_lds(v_lds, v_ptr, lds_offset, g_offset_s, g_offset_v);
-                }
-            }
-
-            flash::wait_buffer_data_arrived<true>(V_LOAD_REQUESTS);
-
-            lds_stage_id ^= 1;
-
-            int v_lds_load_offset = v_lds_base + warp_id * WARP_V_BYTES + lds_stage_id * STAGE_BYTES;
-            DS_READ_MATRIX_32X32_B16(v_lds_load_offset, v_reg[0].f16, v_reg[1].f16, false);
-
-            flash::wait_lds_data_arrived<false>(1);
-            int p_i = total_loop - 1;
-            {
-                int min_tile_nk = 0;
-                int pv_tile_id = v_pass * 2 + min_tile_nk;
-                #pragma unroll
-                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
-                    pv_reg[pv_tile_id][min_tile_n].f32 = mmac_4interleave<Element, ElementAccum>(
-                        p_reg[p_i / 2][p_i % 2].f16x4,
-                        v_reg[min_tile_nk].f16x4[min_tile_n],
-                        pv_reg[pv_tile_id][min_tile_n].f32);
-                }
-            }
-            flash::wait_lds_data_arrived<false>(0);
-            {
-                int min_tile_nk = 1;
-                int pv_tile_id = v_pass * 2 + min_tile_nk;
-                #pragma unroll
-                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
-                    pv_reg[pv_tile_id][min_tile_n].f32 = mmac_4interleave<Element, ElementAccum>(
-                        p_reg[p_i / 2][p_i % 2].f16x4,
-                        v_reg[min_tile_nk].f16x4[min_tile_n],
-                        pv_reg[pv_tile_id][min_tile_n].f32);
-                }
-            }
-        }
-
-        flash::wait_buffer_data_arrived<true>(0);
-
-        lds_stage_id ^= 1;
-        {
-            int v_lds_load_offset = v_lds_base + warp_id * WARP_V_BYTES + lds_stage_id * STAGE_BYTES;
-            DS_READ_MATRIX_32X32_B16(v_lds_load_offset, v_reg[0].f16, v_reg[1].f16, false);
-        }
-
-        flash::wait_lds_data_arrived<false>(1);
-
-        if (v_pass == 1) {
-            int abc[1];
-            int index_topk_qk = flash::msa128_nonneg_index(
-                index_ptr[(((n_loop_real + 1) % N_BLOCKS_IN_INDEX_SLOT) * kBlockK)]);
-            int offset_m = index_topk_qk * seqlen_k_stride;
-            auto g_abc = (reinterpret_cast<uint64_t>(k_faker + offset_m));
-            inline_s_load_dword(abc[0], g_abc, 0);
-        }
-
-        {
-            int min_tile_nk = 0;
-            int pv_tile_id = v_pass * 2 + min_tile_nk;
-            constexpr int P_LAST_I = N_GROUPS - 1;
-            #pragma unroll
-            for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
-                pv_reg[pv_tile_id][min_tile_n].f32 = mmac_4interleave<Element, ElementAccum>(
-                    p_reg[P_LAST_I / 2][P_LAST_I % 2].f16x4,
-                    v_reg[min_tile_nk].f16x4[min_tile_n],
-                    pv_reg[pv_tile_id][min_tile_n].f32);
-            }
-        }
+    };
+    // msa_prefill_nopage_64_h4bt_n32_ss prefetches V panels 0 and 1 before softmax.
+    // After reading each LDS slot, reuse it for panel pos + 2.
+    constexpr int panels = 2 * N_GROUPS;
+    #pragma unroll
+    for (int pos = 0; pos < panels; ++pos) {
+        const int slot = pos % 2;
+        const int group = pos % N_GROUPS;
+        flash::wait_buffer_data_arrived<false>(pos == panels - 1 ? 0 : V_LOAD_REQUESTS);
+        const int addr = v_lds_base + warp_id * WARP_V_BYTES + slot * STAGE_BYTES;
+        DS_READ_MATRIX_32X32_B16(addr, v_reg[0].f16, v_reg[1].f16, false);
         flash::wait_lds_data_arrived<false>(0);
-        {
-            int min_tile_nk = 1;
-            int pv_tile_id = v_pass * 2 + min_tile_nk;
-            constexpr int P_LAST_I = N_GROUPS - 1;
+        if (pos + 2 < panels) issue(pos + 2);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tile = pos / N_GROUPS * 2 + h;
             #pragma unroll
-            for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
-                pv_reg[pv_tile_id][min_tile_n].f32 = mmac_4interleave<Element, ElementAccum>(
-                    p_reg[P_LAST_I / 2][P_LAST_I % 2].f16x4,
-                    v_reg[min_tile_nk].f16x4[min_tile_n],
-                    pv_reg[pv_tile_id][min_tile_n].f32);
+            for (int k = 0; k < 2; ++k) {
+                pv_reg[tile][k].f32 = mmac_4interleave<Element, ElementAccum>(
+                    p_reg[group / 2][group % 2].f16x4, v_reg[h].f16x4[k], pv_reg[tile][k].f32);
             }
         }
     }
@@ -982,8 +904,10 @@ __forceinline__ __device__ void pv_gemm_msa128_decode_nopage_64_new_999(
     flash::wait_lds_data_arrived<false>(0);
 
     int abc[1];
-    int index_topk_qk = index_ptr[(((n_loop_real+1) % 16) * 64) + warp_id * 16];
-    int offset_m = index_topk_qk * seqlen_k_stride;
+    // The lookahead can hit a padded -1 even on a large cache.
+    const int index_topk_qk = flash::msa128_nonneg_index(
+        index_ptr[((n_loop_real + 1) % 16) * 64 + warp_id * 16]);
+    const int64_t offset_m = int64_t(index_topk_qk) * seqlen_k_stride;
     auto g_abc = (reinterpret_cast<uint64_t>(k_faker + offset_m));
     inline_s_load_dword(abc[0], g_abc, 0);
 

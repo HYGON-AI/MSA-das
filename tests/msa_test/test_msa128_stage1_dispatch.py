@@ -6,17 +6,13 @@ match the fp32 reference of the dequantized values, and invalid phase flags must
 Run: python3 test_msa128_stage1_dispatch.py
 """
 
-# Keep standalone scripts able to import MSA and shared test helpers.
-import sys as _sys
-from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[0]),
-                  str(_Path(__file__).resolve().parents[1])]
-
 import os
 import sys
 
 import torch
+from msa_test_utils import setup_test_paths
 
+setup_test_paths()
 import msa
 from test_msa128_stage1_prefill_bf16_acc import phase_flags, ref_tile_max_score
 

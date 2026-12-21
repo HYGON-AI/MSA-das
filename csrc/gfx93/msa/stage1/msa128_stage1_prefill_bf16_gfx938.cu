@@ -29,7 +29,7 @@ namespace {
 
 #if defined(__gfx938__)
 
-template <int tBlockM, int tChunk, int tPages>
+template <int tBlockM, int tChunk>
 __global__ void __launch_bounds__(kNumThreads, 4)
 msa128_stage1_page_max_v10(
     scalar_t* A_data,
@@ -82,8 +82,9 @@ msa128_stage1_page_max_v10(
     if (q_row0 >= q_len) return;
 
     const int n_pages = (kv_len + kPageSize - 1) / kPageSize;
-    const int page_begin = page_group * tPages;
-    int page_end = page_begin + tPages;
+    const int pages_per_group = r[kMetaPagesPerGroup];
+    const int page_begin = page_group * pages_per_group;
+    int page_end = page_begin + pages_per_group;
     if (page_end > n_pages) page_end = n_pages;
     if (page_begin >= n_pages) return;
 
@@ -109,22 +110,24 @@ msa128_stage1_page_max_v10(
         }
         lim_reg[m] = ke;
     }
-#pragma unroll
-    for (int off = 32; off >= 1; off >>= 1) {
+    // The limits repeat every 16 lanes.
+    #pragma unroll
+    for (int off = kMmaM / 2; off >= 1; off >>= 1) {
         lo = min(lo, __shfl_xor(lo, off, kWarpSize));
         hi = max(hi, __shfl_xor(hi, off, kWarpSize));
     }
     const int warp_lo = __builtin_amdgcn_readfirstlane(lo);
     const int warp_hi = __builtin_amdgcn_readfirstlane(hi);
-    // CTA-wide: nothing in this page group is visible to any row.
+    // Stop at the last chunk visible to any row in this CTA.
+    int cta_hi = warp_hi;
     {
-        int cta_hi = warp_hi;
         __shared__ int warp_hi_smem[kWarps];
         if (lane == 0) warp_hi_smem[warp_idx] = warp_hi;
         __syncthreads();
 #pragma unroll
         for (int w = 0; w < kWarps; ++w) cta_hi = max(cta_hi, warp_hi_smem[w]);
         if (page_begin * kPageSize >= cta_hi) return;
+        page_end = min(page_end, (cta_hi + kPageSize - 1) / kPageSize);
     }
 
     const bool is_paged = page_ids != nullptr;
@@ -158,12 +161,11 @@ msa128_stage1_page_max_v10(
 
     // One MLS per warp: panel warp_idx (head-dim columns [32w, 32w+32)) of chunk c of
     // page_local. Callers only issue chunks with at least one valid row.
-    auto issue_chunk = [&](int page_local, int c) {
+    auto issue_chunk = [&](int page_local, int phys, int c) {
         const scalar_t* head0;
         int row_stride;
         int row_off;
         if (is_paged) {
-            const int phys = page_ids[page_off + page_local];
             head0 = B_data + (static_cast<int64_t>(phys) * num_kv_heads + hkv) * kPageSize * kHeadDim;
             row_stride = kHeadDim;
             row_off = 0;
@@ -185,15 +187,16 @@ msa128_stage1_page_max_v10(
     };
 
     const float ninf = -std::numeric_limits<float>::infinity();
-    issue_chunk(page_begin, 0);
+    int phys = is_paged ? page_ids[page_off + page_begin] : 0;
+    issue_chunk(page_begin, phys, 0);
 
     for (int page_local = page_begin; page_local < page_end; ++page_local) {
         const int page_base = page_local * kPageSize;
-        const int page_valid = kv_len - page_base < kPageSize ? (kv_len - page_base) : kPageSize;
+        const int page_valid = min(kPageSize, cta_hi - page_base);
         const int n_chunks = (page_valid + tChunk - 1) / tChunk;
-        const bool has_next_page =
-            page_local + 1 < page_end && (page_local + 1) * kPageSize < kv_len;
+        const bool has_next_page = page_local + 1 < page_end;
 
+        const int next_phys = is_paged && has_next_page ? page_ids[page_off + page_local + 1] : 0;
         float head_max[kTilesM];
 #pragma unroll
         for (int m = 0; m < kTilesM; ++m) head_max[m] = ninf;
@@ -217,9 +220,9 @@ msa128_stage1_page_max_v10(
             // Every warp holds chunk c in registers: the stage is free for chunk c+1.
             flash::wait_all_warp_arrived();
             if (c + 1 < n_chunks) {
-                issue_chunk(page_local, c + 1);
+                issue_chunk(page_local, phys, c + 1);
             } else if (has_next_page) {
-                issue_chunk(page_local + 1, 0);
+                issue_chunk(page_local + 1, next_phys, 0);
             }
             if (!active) continue;
 
@@ -275,11 +278,20 @@ msa128_stage1_page_max_v10(
             }
         }
 
-#pragma unroll
+        // Batch the four independent xor-16 swizzles, then cross wave halves.
+        float tmp[kTilesM];
+        #pragma unroll
         for (int m = 0; m < kTilesM; ++m) {
-            float mx = head_max[m];
-            mx = fmaxf(mx, __shfl_xor(mx, 16, 64));
-            mx = fmaxf(mx, __shfl_xor(mx, 32, 64));
+            tmp[m] = __int_as_float(__builtin_amdgcn_ds_swizzle(
+                __float_as_int(head_max[m]), 0x1f | (16 << 10)));
+        }
+        #pragma unroll
+        for (int m = 0; m < kTilesM; ++m) head_max[m] = fmaxf(head_max[m], tmp[m]);
+        #pragma unroll
+        for (int m = 0; m < kTilesM; ++m) tmp[m] = __shfl_xor(head_max[m], 32, 64);
+        #pragma unroll
+        for (int m = 0; m < kTilesM; ++m) {
+            const float mx = fmaxf(head_max[m], tmp[m]);
             if ((lane / kMmaM) == 0) {
                 const int row = warp_idx * kRowsPerWarp + m * kMmaM + lane;
                 const int q_row = q_row0 + row / qhead_per_kv;
@@ -290,12 +302,13 @@ msa128_stage1_page_max_v10(
                 }
             }
         }
+        phys = next_phys;
     }
 }
 
 #else  // !__gfx938__
 
-template <int tBlockM, int tChunk, int tPages>
+template <int tBlockM, int tChunk>
 __global__ void __launch_bounds__(kNumThreads, 4)
 msa128_stage1_page_max_v10(
     scalar_t*, scalar_t*, float*, const uint32_t*, const int*, const int*, const int*,
@@ -310,7 +323,7 @@ void launch_msa128_stage1_v10(
     if (total_work <= 0 || total_q <= 0) return;
     const dim3 grid(static_cast<unsigned>(total_work), 1, static_cast<unsigned>(Hkv));
     const dim3 block(kNumThreads);
-    msa128_stage1_page_max_v10<kPrefillBlockM, kV5Chunk, kPrefillPages><<<grid, block, 0, stream>>>(
+    msa128_stage1_page_max_v10<kPrefillBlockM, kV5Chunk><<<grid, block, 0, stream>>>(
         q_ptr, k_ptr, d_ptr, ke_ptr, page_ids, meta, work_prefix, B, Hq, Hkv,
         contig_k_row_stride, total_q, max_k_tiles);
 }

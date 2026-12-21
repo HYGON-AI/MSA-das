@@ -68,7 +68,7 @@ struct Stage1Selection {
     int pages_per_group;  // pages walked per CTA
     bool is_v6_bm64;      // v6_64 / v6_pair: BlockM 64 for Hq=4, Hkv=1
     bool is_v6_pair;
-    bool auto_pages;      // fp8 v8: the host picks pages_per_group from the launch shape
+    bool auto_pages;      // the host picks pages_per_group from the launch shape
 };
 
 inline Stage1Arch stage1_arch_from_name(const std::string& name) {
@@ -94,8 +94,8 @@ inline const char* env(const char* name) {
     return (e == nullptr || e[0] == '\0') ? nullptr : e;
 }
 
-inline Stage1Selection make(Stage1Kernel k, int block_m, int pages) {
-    return Stage1Selection{k, block_m, pages, false, false, false};
+inline Stage1Selection make(Stage1Kernel k, int block_m, int pages, bool auto_pages = false) {
+    return Stage1Selection{k, block_m, pages, false, false, auto_pages};
 }
 
 // gfx938 bf16 prefill: v10 default (+4.5-19% over the removed v5, 2026-11-04).
@@ -115,7 +115,7 @@ inline Stage1Selection prefill_bf16_gfx938(int Hq, int Hkv) {
         }
         return sel;
     }
-    return make(Stage1Kernel::kPrefillBf16V10, kPrefillBlockM, kPrefillPages);
+    return make(Stage1Kernel::kPrefillBf16V10, kPrefillBlockM, kPrefillPages, true);
 }
 
 // gfx938 bf16 decode: v8 default.
@@ -124,7 +124,7 @@ inline Stage1Selection decode_bf16_gfx938() {
     const std::string s = e != nullptr ? e : "";
     if (s == "v7") return make(Stage1Kernel::kDecodeBf16V1, kDecodeBlockM, kPrefillPages);
     if (s == "v9") return make(Stage1Kernel::kDecodeBf16V3, kDecodeBlockM, kDecodeV3Pages);
-    return make(Stage1Kernel::kDecodeBf16V2, kDecodeV2BlockM, kDecodeV2Pages);
+    return make(Stage1Kernel::kDecodeBf16V2, kDecodeV2BlockM, kDecodeV2Pages, true);
 }
 
 // gfx938 fp8 prefill: v8 default (+5..15% over v7, 2026-11-05; v7 = v6 speed with leaner ISA,
@@ -141,7 +141,7 @@ inline Stage1Selection prefill_fp8_gfx938() {
     if (s == "v8" || s == "v8prof" || s == "v9" || s == "v9prof" || s == "v10" || s == "v10prof") {
         // Pages per CTA: Q load + metadata are paid once per CTA, so more pages amortize them.
         // MSA_STAGE1_FP8_PAGES pins the page count; otherwise the host picks it per launch
-        // (stage1_choose_fp8_pages below).
+        // (stage1_choose_pages below).
         const char* pe = env("MSA_STAGE1_FP8_PAGES");
         const int pages = pe != nullptr ? std::atoi(pe) : kPrefillPages;
         TORCH_CHECK(pages == 4 || pages == 8 || pages == 16 || pages == 32,
@@ -164,32 +164,40 @@ inline Stage1Selection prefill_fp8_gfx938() {
 inline Stage1Selection decode_fp8_gfx938() {
     const char* e = env("MSA_STAGE1_DECODE_FP8_KERNEL");
     const std::string s = e != nullptr ? e : "v1";
-    if (s == "v1") return make(Stage1Kernel::kDecodeFp8V1, kFp8DecodeBlockM, kFp8DecodePages);
+    if (s == "v1") return make(Stage1Kernel::kDecodeFp8V1, kFp8DecodeBlockM, kFp8DecodePages, true);
     TORCH_CHECK(false, "MSA_STAGE1_DECODE_FP8_KERNEL must be v1, got ", s);
-    return make(Stage1Kernel::kDecodeFp8V1, kFp8DecodeBlockM, kFp8DecodePages);
+    return make(Stage1Kernel::kDecodeFp8V1, kFp8DecodeBlockM, kFp8DecodePages, true);
 }
 
 }  // namespace stage1_detail
 
-// fp8 v8: pages one CTA walks. The Q load, the metadata and the first page id are paid once per
-// CTA (about 30% of a 8-page CTA's lifetime), so more pages per CTA amortize them, but fewer CTAs
-// leave the machine under-filled / unbalanced at the end. Measured on gfx938 (72 CUs, 6 resident
-// CTAs per CU; 12 shapes, 4/8/16/32 pages, 2026-11-05): the best page count is the largest one
-// that still leaves at least ~2.5 rounds of CTAs; with fewer than one round even at 8 pages,
-// 4 pages is better. `ctas_at(p)` = CTAs launched with p pages per CTA (before causal early exit).
-constexpr int kFp8V8CtasPerCu = 6;
-constexpr double kFp8V8MinRounds = 2.5;
-
+// ctas_at(p) counts the grid before causal masking. FP8 decode assigns one
+// page per wave, so a four-page group is enough to use a whole CTA. For
+// larger grids keep the original grouping to amortize the Q load.
 template <class CtasAt>
-inline int stage1_choose_fp8_pages(int num_cus, CtasAt ctas_at) {
-    if (num_cus <= 0) return kPrefillPages;
-    const double slots = static_cast<double>(num_cus) * kFp8V8CtasPerCu;
-    int pages = kPrefillPages;
-    for (int p : {16, 32}) {
-        if (static_cast<double>(ctas_at(p)) >= kFp8V8MinRounds * slots) pages = p; else break;
+inline int stage1_choose_pages(const Stage1Selection& sel, int num_cus, CtasAt ctas_at) {
+    if (num_cus <= 0) return sel.pages_per_group;
+    const int64_t cus = num_cus;
+    if (sel.kernel == Stage1Kernel::kDecodeBf16V2) {
+        // One wave owns a BF16 CTA. Keep one page for latency-limited
+        // grids and for long streams. Mid-sized grids reuse Q over three
+        // pages to avoid a lightly populated final round of waves.
+        const int64_t work = ctas_at(1);
+        return work > 8 * cus && work <= 32 * cus ? 3 : sel.pages_per_group;
     }
-    if (pages == kPrefillPages && static_cast<double>(ctas_at(kPrefillPages)) < slots) pages = 4;
-    return pages;
+    if (sel.kernel == Stage1Kernel::kDecodeFp8V1)
+        return ctas_at(kWarps) <= 4 * cus ? kWarps : sel.pages_per_group;
+
+    // Prefill shares each page across four waves. Split small grids more
+    // finely, then grow the group once there are enough CTAs to hide MLS.
+    const int64_t work = ctas_at(1);
+    if (work <= 2 * cus) return 1;
+    if (work <= 8 * cus) return 2;
+    // Use 16 or 32 pages if at least 2.5 rounds of six CTAs/CU remain.
+    if (ctas_at(32) >= 15 * cus) return 32;
+    if (ctas_at(16) >= 15 * cus) return 16;
+    const int rounds = sel.kernel == Stage1Kernel::kPrefillBf16V10 ? 4 : 6;
+    return ctas_at(kPrefillPages) < rounds * cus ? 4 : kPrefillPages;
 }
 
 // (arch, dtype, phase) -> kernel + tile. Unsupported combinations raise.

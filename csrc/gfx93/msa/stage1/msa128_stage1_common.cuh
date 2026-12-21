@@ -42,7 +42,7 @@ constexpr int kMetaNPages = 5;
 constexpr int kMetaNQTiles = 6;
 constexpr int kMetaQoOff = 7;
 constexpr int kMetaNPageGroups = 8;
-constexpr int kMetaPagesPerGroup = 9;  // pages one CTA walks (fp8 v8 reads it; others use a constant)
+constexpr int kMetaPagesPerGroup = 9;  // pages one CTA walks for adaptive kernels
 constexpr int kMetaStride = 12;
 
 // Work tiling. BlockM rows = tokens x (Hq/Hkv) heads; each CTA walks `pages` pages.
@@ -50,8 +50,8 @@ constexpr int kPrefillBlockM = 256;  // bf16 prefill v5/v6 and fp8: WM=64 hides 
 constexpr int kPrefillPages = 8;
 constexpr int kDecodeV2BlockM = 32;
 constexpr int kDecodeBlockM = 16;
-constexpr int kDecodeV2Pages = 12;
-constexpr int kDecodeV3Pages = kDecodeV2Pages;
+constexpr int kDecodeV2Pages = 1;
+constexpr int kDecodeV3Pages = 12;
 constexpr int kFp8DecodeBlockM = 32;
 constexpr int kFp8DecodePages = 16;
 

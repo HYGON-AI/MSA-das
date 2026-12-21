@@ -360,42 +360,12 @@ void launch_msa128_stage1_decode_v1(
 
 #if defined(__gfx938__)
 
-/*
- * decode_v2：每个 wave 独立处理完整 page，不同 wave 并行处理不同页。
- *
- * 环境变量：MSA_STAGE1_KERNEL=v8
- * 当前实例：<tBlockM=32, tChunk=32, tPages=12>
- *
- * Q 分块：
- *   Hq/Hkv=4 时，一个 block 的 Q tile 覆盖 32/4=8 个 Q。
- *   每个 wave 都持有相同的 32 行 Q，共两个 16 行 M tile：
- *     M tile0：Q0~3 的 4 个 head
- *     M tile1：Q4~7 的 4 个 head
- *   同一个 K chunk 加载后，供两个 M tile 复用。
- *
- * Page / wave 分工：
- *   一个 block 处理 12 个 page，按 wave 编号交错分配：
- *
- *   每个 wave 顺序处理自己的 page。
- *   每页包含 4 个 32-token chunk，依次计算并累积 page max。
- *
- * K 加载：
- *   Global -> MLS 64x16 -> LDS -> DS_READ_MATRIX_32X16 -> VGPR。没有显式预取流水。
- *
- * LDS：
- *   每 wave：32 × 128 × sizeof(BF16) = 8KB。每 block：4 × 8KB = 32KB。每个 wave 使用独立 LDS 区域。
- *
- * 归约与同步：
- *   一个 page 的全部计算和最大值归约都由同一个 wave 完成。
- *   只需 wave 内 shuffle，不需要跨 wave 归约或 block barrier。
- *
- * 特点：
- *   相比 v1，采用页间并行，取消每页的跨 wave 同步与归约。
- *   当前 M tile 扩大到32行，在4:1场景下可一次覆盖每请求8个 Q，
- *   避免将 R=8 拆成两个 Q tile 后重复加载同一请求的 K。
- */
-template <int tBlockM, int tChunk, int tPages>
-__global__ void __launch_bounds__(kNumThreads, 2)
+// Decode v2 uses a single wave per CTA. One wave keeps the 32-row Q
+// tile (eight tokens at 4:1) for the whole group of consecutive pages.
+// K uses a single 8 KiB LDS slot. Once DS_READ has placed a 32-token
+// chunk in VGPRs, its successor can start loading before MMAC.
+template <int tBlockM, int tChunk>
+__global__ void __launch_bounds__(kWarpSize, 2)
 msa128_stage1_page_max_decode_v2(
     scalar_t* A_data,
     scalar_t* B_data,
@@ -410,17 +380,12 @@ msa128_stage1_page_max_decode_v2(
     const int contig_k_row_stride,
     const int total_q,
     const int max_k_tiles) {
-    static_assert(tBlockM == 2 * kMmaM, "decode_v4 needs one 16-row Q tile per wave");
-    static_assert(tChunk == kV5Chunk, "decode_v4 needs 32-token MLS chunks");
-    // static_assert(tPages == 8 && kWarps == 4, "decode_v4 needs two pages per wave");
-    static_assert(kNumThreads == kWarps * kWarpSize, "decode_v4 needs four waves");
+    static_assert(tBlockM == 2 * kMmaM, "decode_v2 needs two 16-row Q tiles");
+    static_assert(tChunk == kV5Chunk, "decode_v2 needs 32-token MLS chunks");
     constexpr int kTilesN = tChunk / kMmaN;
     constexpr int kTilesM = tBlockM / kMmaM;
-    constexpr int kChunks = kPageSize / tChunk;
     constexpr int kWaveKElems = kV5NumPanels * kV5PanelElems;
-    constexpr int kWaveKBytes = kWaveKElems * sizeof(scalar_t);
-    static_assert(kWarps * kWaveKBytes == 32 * 1024, "decode_v4 LDS must be 32KB");
-    __shared__ __align__(16) scalar_t k_smem[kWarps * kWaveKElems];
+    __shared__ __align__(16) scalar_t k_smem[kWaveKElems];
 
     const int gid = static_cast<int>(blockIdx.x);
     const int hkv = static_cast<int>(blockIdx.z);
@@ -439,41 +404,25 @@ msa128_stage1_page_max_decode_v2(
     const int page_group = local / n_q_tiles;  // n方向
     const int q_tile = local % n_q_tiles;  // m方向
 
-    const int warp_idx = __builtin_amdgcn_readfirstlane(threadIdx.x / kWarpSize);
-    const int lane = threadIdx.x % kWarpSize;
+    const int lane = threadIdx.x;
     const int qhead_per_kv = num_heads / num_kv_heads;
     const int tokens_per_cta = tBlockM / qhead_per_kv;
     const int q_row0 = q_tile * tokens_per_cta;
-    
-    const int m_valid = min(kTilesM, ((q_len - q_row0) * qhead_per_kv + kMmaM - 1) / kMmaM);
+
     if (q_row0 >= q_len) return;
-
     const int tile_q_count = min(tokens_per_cta, q_len - q_row0);
-    const int last_q = q_row0 + tile_q_count - 1;
-    uint32_t last_boundary;
-    if (KE != nullptr) {
-        last_boundary = KE[q_off + last_q];
-    } else {
-        const int end = last_q + qo_off + 1;
-        last_boundary = static_cast<uint32_t>(end < kv_len ? (end > 0 ? end : 0) : kv_len);
-    }
-    const int max_ke = last_boundary < static_cast<uint32_t>(kv_len) ? static_cast<int>(last_boundary) : kv_len;
-
-    const int visible_pages = (max_ke + kPageSize - 1) / kPageSize;
-
-    const int page_begin = page_group * tPages;
-
-    if (page_begin >= visible_pages) return;
-
-    const int page_end = min(page_begin + tPages, visible_pages);
+    const int m_valid = (tile_q_count * qhead_per_kv + kMmaM - 1) / kMmaM;
+    const int pages_per_group = r[kMetaPagesPerGroup];
+    const int page_begin = page_group * pages_per_group;
 
     half4_t A_reg[kTilesM][8];
     uint32_t lim[kTilesM];
-    for(int m = 0; m < kTilesM; m++) {
+    #pragma unroll
+    for (int m = 0; m < kTilesM; ++m) {
         const int row = m * kMmaM + lane % kMmaM;
         const int q_local = q_row0 + row / qhead_per_kv;
         const int hq = hkv * qhead_per_kv + row % qhead_per_kv;
-        const bool row_ok = q_local < q_len;
+        const bool row_ok = row < tile_q_count * qhead_per_kv;
         uint32_t boundary = 0;
         if (row_ok) {
             if (KE != nullptr) {
@@ -499,15 +448,21 @@ msa128_stage1_page_max_decode_v2(
             }
         }
     }
+    // The same row bounds repeat in each 16-lane group. A non-monotone
+    // k_end can make an earlier token more visible than the last one.
+    int max_ke = static_cast<int>(max(lim[0], lim[1]));
+    #pragma unroll
+    for (int delta = kMmaM / 2; delta > 0; delta >>= 1)
+        max_ke = max(max_ke, __shfl_xor(max_ke, delta, kWarpSize));
+    const int visible_pages = (max_ke + kPageSize - 1) / kPageSize;
+    if (page_begin >= visible_pages) return;
+    const int page_end = min(page_begin + pages_per_group, visible_pages);
     flash::wait_buffer_data_arrived<false>(0);
 
     const bool is_paged = page_ids != nullptr;
-    const int wave_lds_off = warp_idx * kWaveKBytes;
     const int k_lds_base = static_cast<int>(reinterpret_cast<size_t>(k_smem));
 
-    // No block-wide barriers: waves may have different page/chunk counts at
-    // the KV tail because they never consume another wave's LDS or results.
-    for (int page_local = page_begin + warp_idx; page_local < page_end; page_local += kWarps) {
+    for (int page_local = page_begin; page_local < page_end; ++page_local) {
         const int page_base = page_local * kPageSize;
         const int page_valid = kv_len - page_base < kPageSize ? kv_len - page_base : kPageSize;
         scalar_t* B_head0;
@@ -528,40 +483,8 @@ msa128_stage1_page_max_decode_v2(
         float head_max[kTilesM];
         #pragma unroll
         for (int m = 0; m < kTilesM; ++m) head_max[m] = -std::numeric_limits<float>::infinity();
-        #pragma unroll 1
-        for (int c = 0; c < kChunks; ++c) {
-            const int chunk_start = c * tChunk;
-            if (page_base + chunk_start >= max_ke) break;
+        auto load_chunk = [&](int chunk_start) {
             const int valid_rows = page_valid - chunk_start;
-            if (valid_rows <= 0) break;
-
-            // Load the complete 32x128 chunk into this wave's private buffer.
-            // All four MLS operations finish before DS_READ; no pipelining.
-
-            // mls_32_32 + ds_32*16
-            // #pragma unroll
-            // for (int p = 0; p < kV5NumPanels; ++p) {
-            //     vec4_uint k_srsrc;
-            //     k_srsrc[2] = b_row_stride;
-            //     k_srsrc[3] = inline_min_max<0, 32>(tChunk - valid_rows) << 8;
-            //     *(uint64_t*)&k_srsrc = VA_LIMIT_BITS(reinterpret_cast<uint64_t>(
-            //         B_head0 + static_cast<int64_t>(b_row_off + chunk_start) * b_row_stride +
-            //         p * kV5PanelSize));
-            //     int lds_off = wave_lds_off + p * kV5PanelBytes;
-            //     inline_matrix_load_32x32_b16_lds_trans<0, 1>(k_smem, k_srsrc, lds_off, 0);
-            // }
-            // flash::wait_buffer_data_arrived<false>(0);
-
-            // union_vec4_f16x2<bhalf_t> k_reg[8];
-            // #pragma unroll
-            // for (int p = 0; p < kV5NumPanels; ++p) {
-            //     const int panel_off = k_lds_base + wave_lds_off + p * kV5PanelBytes;
-            //     DS_READ_MATRIX_32X32_B16(
-            //         panel_off, k_reg[p * 2].f16, k_reg[p * 2 + 1].f16, true);
-            // }
-            // flash::wait_lds_data_arrived<false>(0);
-
-            // mls_64_16 + ds_32_16
             #pragma unroll
             for (int p = 0; p < kV5NumPanels; ++p) {
                 vec4_uint k_srsrc;
@@ -570,11 +493,16 @@ msa128_stage1_page_max_decode_v2(
                 const int missing_rows = inline_min_max<0, 16>(16 - (valid_rows - token_half * 16));
                 k_srsrc[3] = missing_rows << 8;
                 *(uint64_t*)&k_srsrc = VA_LIMIT_BITS(reinterpret_cast<uint64_t>(
-                    B_head0 + static_cast<int64_t>(b_row_off + chunk_start + (p>>1) * 16) 
-                    * b_row_stride + (p&1) * 64));
-                int lds_off = wave_lds_off + p * kV5PanelBytes;
+                    B_head0 + static_cast<int64_t>(b_row_off + chunk_start + token_half * 16)
+                    * b_row_stride + (p & 1) * 64));
+                int lds_off = p * kV5PanelBytes;
                 inline_matrix_load_64x16_b16_lds_trans<0, 1>(k_smem, k_srsrc, lds_off, 0);
             }
+        };
+        const int visible = min(max_ke - page_base, page_valid);
+        load_chunk(0);
+        #pragma unroll 1
+        for (int chunk_start = 0; chunk_start < visible; chunk_start += tChunk) {
             flash::wait_buffer_data_arrived<false>(0);
 
             union_vec4_f16x2<bhalf_t> k_reg[8];
@@ -582,22 +510,25 @@ msa128_stage1_page_max_decode_v2(
             for (int nn = 0; nn < kTilesN; ++nn) {  // 32/16=2
                 #pragma unroll
                 for (int p = 0; p < kV5NumPanels; ++p) {
-                    const int panel_off = k_lds_base + wave_lds_off + nn * 2 * kV5PanelBytes
+                    const int panel_off = k_lds_base + nn * 2 * kV5PanelBytes
                                                     + p * kV5PanelBytes / 2;
                     DS_READ_MATRIX_32X16_B16(panel_off, k_reg[p * 2 + nn].f16, true);
                 }
-            } 
+            }
             flash::wait_lds_data_arrived<false>(0);
 
+            // Each wave owns its LDS slot. Prefetch after the final DS
+            // read so that the next transfer overlaps the current MMAC.
+            if (chunk_start + tChunk < visible) load_chunk(chunk_start + tChunk);
             floatx4 C_reg[kTilesM][kTilesN];  // 2
             #pragma unroll
-            for (int m = 0; m < kTilesM; ++m) 
+            for (int m = 0; m < kTilesM; ++m)
                 #pragma unroll
-                for (int n = 0; n < kTilesN; ++n) 
+                for (int n = 0; n < kTilesN; ++n)
                     C_reg[m][n] = {0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll
             for (int m = 0; m < kTilesM; ++m) {
-                if(m >= m_valid) continue;
+                if (m >= m_valid) continue;
                 #pragma unroll
                 for (int p = 0; p < kV5NumPanels; ++p) {
                     #pragma unroll
@@ -626,7 +557,7 @@ msa128_stage1_page_max_decode_v2(
                         for (int j = 0; j < 4; ++j) {
                             const int col = col0 + lane / kMmaN + n * kMmaN + j * 4;
                             if (static_cast<uint32_t>(col) < lim[m])
-                                head_max[m] = fmaxf(head_max[m], C_reg[m][n][j]);    
+                                head_max[m] = fmaxf(head_max[m], C_reg[m][n][j]);
                         }
                     }
                 }
@@ -636,7 +567,7 @@ msa128_stage1_page_max_decode_v2(
         // Each Q row spans lanes row + {0,16,32,48}. Its owner writes once.
         #pragma unroll
         for (int m = 0; m < kTilesM; ++m) {
-            if(m >= m_valid) continue;
+            if (m >= m_valid) continue;
             const int row = m * kMmaM + lane % kMmaM;
             const int q_local = q_row0 + row / qhead_per_kv;
             const int hq = hkv * qhead_per_kv + row % qhead_per_kv;
@@ -650,8 +581,8 @@ msa128_stage1_page_max_decode_v2(
 
 #else
 
-template <int tBlockM, int tChunk, int tPages>
-__global__ void __launch_bounds__(kNumThreads, 2)
+template <int tBlockM, int tChunk>
+__global__ void __launch_bounds__(kWarpSize, 2)
 msa128_stage1_page_max_decode_v2(
     scalar_t*, scalar_t*, float*, const uint32_t*, const int*, const int*,
     const int*, const int, const int, const int, const int, const int, const int) {}
@@ -665,8 +596,8 @@ void launch_msa128_stage1_decode_v2(
     int contig_k_row_stride, int total_q, int max_k_tiles, hipStream_t stream) {
     if (total_work <= 0 || total_q <= 0) return;
     const dim3 grid(static_cast<unsigned>(total_work), 1, static_cast<unsigned>(Hkv));
-    const dim3 block(kNumThreads);
-    msa128_stage1_page_max_decode_v2<kDecodeV2BlockM, kV5Chunk, kDecodeV2Pages>
+    const dim3 block(kWarpSize);
+    msa128_stage1_page_max_decode_v2<kDecodeV2BlockM, kV5Chunk>
         <<<grid, block, 0, stream>>>(
             q_ptr, k_ptr, d_ptr, ke_ptr, page_ids, meta, work_prefix, B, Hq, Hkv,
             contig_k_row_stride, total_q, max_k_tiles);

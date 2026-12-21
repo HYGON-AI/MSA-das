@@ -495,7 +495,7 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
 
             decode_dsa_apply_mask_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN, 1>(s_reg, index_lds, warp_offset_in_seqkv, real_topk);
 
-            prefill_mla_softmax_rescale_o<false, Is_causal, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
+            prefill_mla_softmax_rescale_o<false, true, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
 
             union_vec2_f16x2<Element> p_reg[(WARP_M / 16) * (kBlockN / 32)][2];
             prefill_mla_convert_pk_type<WARP_M, kBlockN, Element, ElementAccum, 1>(p_reg, s_reg);
@@ -505,6 +505,7 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
 
         lds_offset = __builtin_amdgcn_readfirstlane(warp_id * 4 * 64);
         g_offset_v = tid * 4;
+        flash::wait_all_warp_arrived();
         g_offset_s = 1024 + warp_id * 256;
         inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
         flash::wait_buffer_data_arrived<true>(0);
@@ -530,9 +531,9 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
                 QK_GEMM_FUNC(q_ptr, q_ptr, k_ptr_buffer, k_faker, q_lds, k_lds, v_lds, q_reg, s_reg, warp_id, seqlen_qv_stride, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_lds, params.k_batch_stride, params.v_batch_stride, params.page_block_size, n_loop_real, warp_seqq_limit, warp_seqkv_limit);
             }
 
-            decode_dsa_apply_mask_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN, 1>(s_reg, index_lds, warp_offset_in_seqkv, real_topk);
+            decode_dsa_apply_mask_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN, 1>(s_reg, index_lds, n_loop_real * kBlockN, 1024);
 
-            prefill_mla_softmax_rescale_o<false, Is_causal, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
+            prefill_mla_softmax_rescale_o<false, true, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
 
             union_vec2_f16x2<Element> p_reg[(WARP_M / 16) * (kBlockN / 32)][2];
             prefill_mla_convert_pk_type<WARP_M, kBlockN, Element, ElementAccum, 1>(p_reg, s_reg);
@@ -682,7 +683,7 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
 
             decode_dsa_apply_mask_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN, 1>(s_reg, index_warp, warp_offset_in_seqkv, 256);
 
-            prefill_mla_softmax_rescale_o<false, Is_causal, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
+            prefill_mla_softmax_rescale_o<false, true, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
 
             union_vec2_f16x2<Element> p_reg[(WARP_M / 16) * (kBlockN / 32)][2];
             prefill_mla_convert_pk_type<WARP_M, kBlockN, Element, ElementAccum, 1>(p_reg, s_reg);
@@ -723,7 +724,7 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
         const int split_id = blockIdx.y;
         int warp_id_vec = threadIdx.x / 64;
         const int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
-        const int m_block = blockIdx.x;
+        const int m_block = blockIdx.x / 2;
         constexpr bool Is_FlashMLA = !Is_prefix;
 
         int actual_seqlen_q = params.seqlen_q;
@@ -734,10 +735,13 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
         Element* q_lds = (Element*)&(smem);
         Element* k_lds = q_lds;
         Element* v_lds = q_lds;
-        int* index_lds = (int *)(q_lds + 8 * 1024);
+        // Q is consumed before the loop. Its upper LDS half can then
+        // hold the two index windows, above the 4 KiB K/V slot per wave.
+        int* index_lds = reinterpret_cast<int*>(q_lds + 2 * 2048);
 
         const int query_idx = m_block;
-        const int kv_head = warp_id;
+        // Each half of a query owns two consecutive KV heads.
+        const int kv_head = (blockIdx.x % 2) * 2 + warp_id;
         constexpr int real_topk = 2048;
         const int n_block_total = real_topk / kBlockN;
         const int tiles_per_split = params.partition_size / kBlockN;
@@ -755,7 +759,8 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
             + query_idx * params.sparse_indices_row_stride
             + kv_head * params.sparse_indices_head_stride;
 
-        int row_offset_q = bidb * int64_t(params.q_batch_stride) + query_idx * int64_t(params.q_token_stride);
+        int row_offset_q = bidb * int64_t(params.q_batch_stride) + query_idx * int64_t(params.q_token_stride)
+                         + (kv_head - warp_id) * WARP_M * params.q_head_stride;
         int row_offset_k = kv_head * params.k_head_stride;
         int row_offset_v = kv_head * params.v_head_stride;
         const int64_t official_split_idx = int64_t(bidb) * params.num_splits + split_id;
@@ -869,10 +874,10 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
         constexpr bool Is_Interleave = true;
         int lane_id = threadIdx.x & 63;
         if (params.softmax_lse_ptr != nullptr) {
-            prefill_mla_epilogue_store_lse<WARP_M, Is_even_MN, false, Is_Interleave, ElementAccum, vec_Accum<ElementAccum>, 1>(lse, params.softmax_lse_ptr, official_lse_row_offset, warp_id, lane_id, 0, kBlockM);
+            prefill_mla_epilogue_store_lse<WARP_M, Is_even_MN, false, Is_Interleave, ElementAccum, vec_Accum<ElementAccum>, 1>(lse, params.softmax_lse_ptr, official_lse_row_offset, kv_head, lane_id, 0, kBlockM);
         }
         float* o_ptr = reinterpret_cast<float *>(params.oaccum_ptr) + official_accum_row_offset;
-        prefill_mla_epilogue_store_output_fp32<kHeadDimV, kBlockM, kBlockK, WARP_M, Is_even_MN, ElementAccum, 1>(o_ptr, acc_o, 0, warp_id, lane_id, kHeadDimV, kBlockM);
+        prefill_mla_epilogue_store_output_fp32<kHeadDimV, kBlockM, kBlockK, WARP_M, Is_even_MN, ElementAccum, 1>(o_ptr, acc_o, 0, kv_head, lane_id, kHeadDimV, kBlockM);
     }
 #endif
 }
@@ -1321,10 +1326,10 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
         if constexpr (!Is_FlashMLA)
             qv_ptr = prepare_for_buffer_load<kHeadDim>(reinterpret_cast<Element*>(params.qv_ptr) + 0);
         auto k_ptr = prepare_for_buffer_load<kHeadDim>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
-        auto k_ptr_buffer = prepare_for_buffer_load<kHeadDim, Element>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
+        auto k_ptr_buffer = tcp_cache_swizzle_func<64, Element>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
         auto k_ptr_buffer_base = k_ptr_buffer;
         auto v_ptr = prepare_for_buffer_load<kHeadDimV>(reinterpret_cast<Element*>(params.v_ptr) + row_offset_v);
-        auto v_ptr_buffer = prepare_for_buffer_load<kHeadDim, Element>(reinterpret_cast<Element*>(params.v_ptr) + row_offset_v);
+        auto v_ptr_buffer = tcp_cache_swizzle_func<64, Element>(reinterpret_cast<Element*>(params.v_ptr) + row_offset_v);
         auto index_ptr_buffer = prepare_for_buffer_load<kHeadDim, int>(reinterpret_cast<int*>(index_ptr));
 
         auto k_faker = reinterpret_cast<Element*>(params.k_ptr) + row_offset_k;
@@ -1400,11 +1405,25 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
                          index_lds, params.k_batch_stride, params.v_batch_stride, n_loop_local,
                          /*k_head_stride=*/0, /*max_seq_q_offset=*/0, /*max_seq_k_offset=*/warp_seqkv_limit);
 
+            // The last QK panel has been consumed. Stage V during softmax.
+            #pragma unroll
+            for (int slot = 0; slot < 2; ++slot) {
+                const int idx = flash::msa128_nonneg_index(
+                    index_warp[n_loop_local * kBlockN + slot * 16 + tid / 4]);
+                const int voff = tid % 4 * 4 + idx * seqlen_v_stride * int(sizeof(Element)) / 4;
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int off = warp_id * 1024 + slot * 512 + h * 256;
+                    inline_buffer_load_dwordx4_lds(v_lds, v_ptr_buffer, off, h * 16, voff);
+                }
+            }
+
             if constexpr (NeedIndexGuard) {
                 prefill_dsa_apply_mask_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN, 1>(s_reg, index_warp, warp_offset_in_seqkv, 256);
             }
 
-            prefill_mla_softmax_rescale_o<false, Is_causal, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
+            // A row can start with a fully masked tile even in noncausal mode.
+            prefill_mla_softmax_rescale_o<false, true, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
 
             union_vec2_f16x2<Element> p_reg[(WARP_M / 16) * (kBlockN / 32)][2];
             prefill_mla_convert_pk_type<WARP_M, kBlockN, Element, ElementAccum, 1>(p_reg, s_reg);
@@ -1423,6 +1442,11 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
                                      + token_of_warp * int64_t(params.o_row_stride);
         const int row_offset_lse_token = bidb * params.seqlen_q
                                        + token_of_warp * (params.ngroups * params.h_k);
+        if (warp_active && lane_id < WARP_M && params.scores_max_ptr != nullptr) {
+            const int head = kv_head * WARP_M + lane_id;
+            params.scores_max_ptr[row_offset_lse_token + head] =
+                scores_max[0].f32[0] * params.scale_softmax;
+        }
         if (warp_active && params.softmax_lse_ptr != nullptr) {
             prefill_mla_epilogue_store_lse<WARP_M, /*Is_even_MN=*/true, false, Is_Interleave, ElementAccum, vec_Accum<ElementAccum>, 1>(
                 lse, params.softmax_lse_ptr, row_offset_lse_token, kv_head, lane_id, 0, kBlockM);
