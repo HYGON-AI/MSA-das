@@ -169,15 +169,17 @@ def check_attention_fp8_protocol(gfx938, *, prefill, splits):
     torch.testing.assert_close(actual, paged, rtol=0, atol=0)
 
 
-def check_stage1_stage2_stage3_chain(gfx938, *, prefill, splits):
+def check_stage1_stage2_stage3_chain(gfx938, *, prefill, splits, long_prefill=False):
     from msa import (
         msa2_stage1_block_max_fp8, msa2_stage1_compress_fp8, msa2_stage2_topk_select,
         msa2_stage3_attention_fp8, msa2_stage3_num_splits,
     )
 
     gen = torch.Generator().manual_seed(1503)
-    q_lengths = [0, 3, 2]
-    seq_lens = [0, 241, 2070]
+    # The long case has 2*CU+1 rows, an empty request and two causal frontiers.
+    middle = 2 * torch.cuda.get_device_properties(gfx938).multi_processor_count - 1 if long_prefill else 3
+    q_lengths = [0, middle, 2]
+    seq_lens = [0, max(241, middle), 2070]
     index_pages, centers, scales, tail = page_caches(seq_lens, gfx938, gen)
     index_pages = index_pages.to(gfx938)
     seq = device_int(seq_lens, gfx938)
@@ -190,10 +192,15 @@ def check_stage1_stage2_stage3_chain(gfx938, *, prefill, splits):
     )
     score, visible = msa2_stage1_block_max_fp8(q_index, centers, scales, cu, seq, index_pages, is_prefill=prefill)
     indices, lengths = msa2_stage2_topk_select(score, visible)
-    assert lengths.tolist() == [15, 15, 16, 128, 128]
+    assert lengths.tolist() == [
+        min(128, pos // 16 + 1)
+        for n, length in zip(q_lengths, seq_lens) for pos in range(length - n, length)
+    ]
     q = torch.randn((sum(q_lengths), 128, 256), generator=gen).to(FP8).float()
     kv = [torch.randn((n, 256), generator=gen).to(FP8).float() for n in seq_lens]
     cache, pages = paged_kv(kv, gfx938, gen)
+    if long_prefill:
+        cache = cache.contiguous()  # Standard 32 KiB page stride for long_prefill_kernel.
     scales = (1.0, 1.0, 1.0, 32.0, 0.0625)
     qs, ks, vs, ps = scale_tensors(scales[:4], gfx938)
     actual = msa2_stage3_attention_fp8(

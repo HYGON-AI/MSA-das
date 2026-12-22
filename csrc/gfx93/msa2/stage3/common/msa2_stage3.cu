@@ -29,6 +29,12 @@ int checked_int(int64_t n, const char* name) {
     return static_cast<int>(n);
 }
 
+// No phase flag in the packed API. Use the same host-only decision for
+// automatic KV splitting and phase dispatch, including graph capture.
+bool short_query(int64_t rows, int64_t batch) {
+    return rows <= 16 * batch;
+}
+
 void check_splits(int64_t splits, bool allow_auto = false) {
     TORCH_CHECK((allow_auto && splits == 0) || splits == 1 || splits == 2 || splits == 4 || splits == 8,
                 "num_splits must be ", allow_auto ? "0 (auto), " : "", "1, 2, 4 or 8");
@@ -78,7 +84,7 @@ int64_t msa2_stage3_num_splits(int64_t rows, int64_t batch, int64_t kv_tokens) {
     TORCH_CHECK(kv_tokens >= 0, "kv_tokens must be nonnegative");
     TORCH_CHECK(rows == 0 || batch > 0, "nonempty q requires at least one request");
     // The packed API has no phase tag. Keep long prefills on the single-split kernel.
-    if (rows == 0 || rows > 16 * batch || rows > 56) return 1;
+    if (rows == 0 || !short_query(rows, batch) || rows > 56) return 1;
 
     // Measured on 72-CU gfx938, including the FP32 partial writes and Combine.
     // Only host shape information is available during graph capture.
@@ -174,6 +180,15 @@ Msa2AttentionResult msa2_stage3_attention_fp8(
         }
     }
     if (rows == 0) return {output, lse};
+    // An empty page table may have a null data pointer, which the
+    // kernel uses to identify flat KV. All logical pages are missing.
+    if (page_table && width == 0) {
+        output.zero_();
+        if (lse) lse->fill_(-INFINITY);
+        if (parts_o) parts_o->zero_();
+        if (parts_lse) parts_lse->fill_(-INFINITY);
+        return {output, lse};
+    }
 
     const AttentionParams params{
         static_cast<const uint64_t*>(q.data_ptr()), static_cast<const uint64_t*>(kv.data_ptr()),
@@ -184,7 +199,11 @@ Msa2AttentionResult msa2_stage3_attention_fp8(
         kv.size(0), kv.stride(0), width, rows, batch, static_cast<int>(num_splits), sm_scale,
     };
     const auto stream = at::cuda::getCurrentCUDAStream().stream();
-    launch_attention(params, compute_units, stream);
+    // Explicit multi-split calls always require the partial-output path.
+    if (params.splits > 1 || short_query(rows, batch))
+        launch_decode(params, compute_units, stream);
+    else
+        launch_prefill(params, compute_units, stream);
     check_launch("msa2_stage3_attention_fp8");
     if (num_splits > 1) {
         launch_combine(params.partial_o, params.partial_lse, params.out, params.lse, rows, params.splits, stream);

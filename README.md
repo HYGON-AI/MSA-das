@@ -275,9 +275,9 @@ print(out.shape, out.dtype)  # [32, 128, 192], torch.bfloat16
 | --- | --- | --- |
 | Stage1 | [Page Max](csrc/gfx93/msa/stage1/) | [压缩与调度](csrc/gfx93/msa2/stage1/common/) · [Prefill](csrc/gfx93/msa2/stage1/prefill/) · [Decode](csrc/gfx93/msa2/stage1/decode/) |
 | Stage2 | [Top16 与 Expand](csrc/gfx93/msa/stage2/) | [Exact Top128 与 Expand](csrc/gfx93/msa2/stage2/) |
-| Stage3 | [Prefill 与 Decode](csrc/gfx93/msa/stage3/) | [接口与分片](csrc/gfx93/msa2/stage3/common/) · [共用 Attention](csrc/gfx93/msa2/stage3/prefill/) · [Combine](csrc/gfx93/msa2/stage3/decode/) |
+| Stage3 | [Prefill 与 Decode](csrc/gfx93/msa/stage3/) | [接口与公共算子](csrc/gfx93/msa2/stage3/common/) · [Prefill](csrc/gfx93/msa2/stage3/prefill/) · [Decode 与 Combine](csrc/gfx93/msa2/stage3/decode/) |
 
-MSA2 的 Prefill 和 Decode 共用 `stage3/prefill/` 下的 Attention 内核。单片直接写回，多片再由 `stage3/decode/` 下的 Combine 合并结果。
+MSA2 Stage3 的 Prefill 和 Decode 共用 Python 入口，各自编译独立的 Attention 内核。平均每请求 Q 不超过 16 行或指定多片时走 Decode，多片结果由 Combine 合并。其余单片请求走 Prefill。当总行数超过 CU 数的两倍、分页 KV 的页跨度为 32 KiB 且 Q 和 KV 均为 16 字节对齐时，自动使用长 Prefill 专用内核。它支持单请求和变长多请求，其他布局沿用通用路径。
 
 Python 导出见 [msa/__init__.py](msa/__init__.py)。MSA 的 [索引接口](msa/msa_interface.py) 与 [Attention 接口](msa/stage3_interface.py) 提供参数说明。MSA2 的绑定见 [api.cpp](csrc/api/api.cpp)，完整的 Prefill 和 Decode 联测见 [Stage3 参考实现](tests/msa2_test/938/stage3_fp8_reference.py)。
 

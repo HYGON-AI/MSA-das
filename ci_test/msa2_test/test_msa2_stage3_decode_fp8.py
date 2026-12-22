@@ -34,6 +34,7 @@ def test_decode_split_policy(gfx938):
 
 @pytest.mark.parametrize(("batch", "q_len", "kv_len", "splits"), [
     (1, 1, 2048, 8), (4, 3, 2048, 4), (3, 15, 2048, 2), (4, 16, 2048, 1),
+    (8, 16, 2048, 1), (10, 16, 2048, 1),  # Short queries with 128 and 160 packed rows.
     (2, 1, 129, 2), (4, 1, 512, 4), (16, 1, 512, 1),
 ])
 def test_decode_auto_split(gfx938, batch, q_len, kv_len, splits):
@@ -69,12 +70,18 @@ def test_decode_auto_split(gfx938, batch, q_len, kv_len, splits):
         msa2_stage3_attention_fp8(q, cache, *args, **kwargs, num_splits=3)
 
 
-@pytest.mark.parametrize("splits", [1, 2, 4, 8])
-def test_decode_head_tile_boundary(gfx938, splits):
+@pytest.mark.parametrize(("splits", "grid_num", "grid_den"), [
+    (1, 1, 2), (2, 1, 2), (4, 1, 2), (8, 1, 2),
+    (2, 1, 1), (4, 1, 1), (8, 1, 1),
+    (2, 4, 3), (4, 4, 3), (8, 4, 3),
+])
+def test_decode_head_tile_boundary(gfx938, splits, grid_num, grid_den):
     from msa import msa2_stage3_attention_fp8
 
-    # Append one request to switch the same prefix from BM64 to BM128.
-    limit = torch.cuda.get_device_properties(gfx938).multi_processor_count // max(2, splits)
+    # Cross R*S = CU/2, CU and 4*CU/3 to exercise double buffering,
+    # BM128 and wave priority. Keep the prefix unchanged.
+    cus = torch.cuda.get_device_properties(gfx938).multi_processor_count
+    limit = grid_num * cus // (grid_den * splits)
     rows = limit + 1
     gen = torch.Generator().manual_seed(938)
     q = torch.randn((rows, 128, 256), generator=gen).to(FP8)
@@ -84,7 +91,9 @@ def test_decode_head_tile_boundary(gfx938, splits):
     seq = [len(kv) - i % 16 for i in range(rows)]
     ids = torch.full((rows, 128), -1, dtype=torch.int32)
     counts = torch.full((rows,), 128, dtype=torch.int32)
-    counts[limit - 4:limit] = torch.tensor([127, 65, 9, 0])
+    checked = min(5, limit)  # Only four rows fit at 8 splits on 72 CUs.
+    sample = slice(limit - checked, limit)
+    counts[sample] = torch.tensor([128, 127, 65, 9, 0][:checked])
     for i, length in enumerate(seq):
         count = int(counts[i])
         if count:
@@ -92,8 +101,8 @@ def test_decode_head_tile_boundary(gfx938, splits):
             ids[i, :count - 1] = torch.randperm(frontier, generator=gen)[:count - 1]
             ids[i, count - 1] = frontier
     # Include a skipped interior tile and a hole across the 64-slot boundary.
-    ids[limit - 5, 40:48] = -1
-    ids[limit - 4, 63:65] = -1
+    ids[sample.start, 40:48] = -1
+    ids[sample.start + 1, 63:65] = -1
     scales = (0.75, 1.0, 0.5, 96.25, 1 / 16)
     qs, ks, vs, ps = scale_tensors(scales[:4], gfx938)
     q_gpu, ids_gpu, counts_gpu = q.to(gfx938), ids.to(gfx938), counts.to(gfx938)
@@ -117,9 +126,8 @@ def test_decode_head_tile_boundary(gfx938, splits):
     small, large = attend(limit), attend(rows)
     for a, b in zip(small, large):
         torch.testing.assert_close(a, b[:-1], rtol=0, atol=0)
-    sample = slice(limit - 5, limit)
     expected = reference_attention(
-        q[sample].float(), [kv] * 5, ids[sample], counts[sample], [1] * 5, seq[sample], scales, splits,
+        q[sample].float(), [kv] * checked, ids[sample], counts[sample], [1] * checked, seq[sample], scales, splits,
     )
     check_result(tuple(x[sample] for x in small[:2]), *expected)
     if splits > 1:
