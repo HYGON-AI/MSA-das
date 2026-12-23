@@ -25,18 +25,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build2604:
-    name: DTK 26.04 / py3.10 / torch 2.11.0
-    uses: ./.github/workflows/_build-test-wheel.yml
-    with:
-      dtk_version: '26.04'
-      dtk_ver: '2604'
-      py_version: '3.10'
-      numpy_version: '1.25.2'
-      torch_version: '2.11.0'
-      run_tests: true
-      run_performance: true
-
   build2610:
     name: DTK 26.10 / py3.12 / torch 2.13.0
     uses: ./.github/workflows/_build-test-wheel.yml
@@ -48,19 +36,6 @@ jobs:
       torch_version: '2.13.0'
       run_tests: true
       run_performance: true
-
-  publish-2604:
-    name: Publish DTK 26.04 / py3.10 / torch 2.11.0
-    if: ${{ github.ref == 'refs/heads/main' && github.repository == 'HYGON-AI/MSA-das' }}
-    needs: [build2604]
-    uses: ./.github/workflows/_publish.yml
-    with:
-      dtk_version: '26.04'
-      dtk_ver: '2604'
-      artifact_pattern: wheel-dtk2604-py3.10-torch2.11.0
-      artifact_suffix: -py3.10-torch2.11.0
-    secrets:
-      PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
 
   publish-2610:
     name: Publish DTK 26.10 / py3.12 / torch 2.13.0

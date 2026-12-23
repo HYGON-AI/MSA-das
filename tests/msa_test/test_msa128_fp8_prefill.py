@@ -24,6 +24,7 @@ MSA128_CORRECTNESS_ONLY=1 skips the performance section.
 
 import math
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -388,7 +389,7 @@ def main():
     # tflops[cfg][(s_q, s_kv)] = [round1, round2, ...]; configs interleave
     # inside each round so drift on the card hits every config alike.
     tflops = {cfg: {shape: [] for shape in perf_cases} for cfg in configs}
-    _reset_csv(_Path(__file__).resolve().with_suffix(".csv"))
+    _reset_csv(Path(__file__).resolve().with_suffix(".csv"))
     for r in range(rounds):
         for cfg in configs:
             set_kernel_config(cfg)
