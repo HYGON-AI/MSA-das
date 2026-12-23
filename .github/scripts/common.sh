@@ -33,6 +33,7 @@ fi
 
 set -u
 cd "${GITHUB_WORKSPACE:?}"
+git config --global --add safe.directory "${GITHUB_WORKSPACE}"
 export PYTHON="${PYTHON:-python3}"
 # Keep build and correctness on the same NumPy for each Python version.
 if [[ -z "${NUMPY_VERSION:-}" ]]; then
@@ -48,7 +49,8 @@ export CI_PROJECT_DIR="${GITHUB_WORKSPACE}"
 export CI_JOB_ID="${GITHUB_RUN_ID:?}_${GITHUB_RUN_ATTEMPT:?}_${GITHUB_JOB:?}_${DTK_VER:?}_${PYTHON_VERSION:?}_${TORCH_VERSION:?}"
 export CI_WORK_DIR="${RUNNER_TEMP:?}/msa-das-${CI_JOB_ID}"
 export WHEEL_OUTPUT="${CI_PROJECT_DIR}/output/dtk${DTK_VER}/py${PYTHON_VERSION}/torch${TORCH_VERSION}"
-export MAX_JOBS="${MAX_JOBS:-$(nproc 2>/dev/null || echo 8)}"
+# Cap default parallel compile jobs to avoid OOM in container pods where nproc reports host cores.
+export MAX_JOBS="${MAX_JOBS:-8}"
 export PYTHONUNBUFFERED=1
 export PYTHONIOENCODING=utf-8
 export PIP_DEFAULT_TIMEOUT=600 PIP_RETRIES=10 PIP_RESUME_RETRIES=10
