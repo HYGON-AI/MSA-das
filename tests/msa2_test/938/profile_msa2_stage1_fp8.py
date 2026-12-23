@@ -2,13 +2,12 @@
 
 import argparse
 
-from benchmark_msa2_stage1_fp8 import BLOCK, CENTERS, DIM, HEADS, PAGE, add_scale_option, ceil_div, scales_per_page
+from benchmark_msa2_stage1_fp8 import BLOCK, CENTERS_PER_PAGE, DIM, HEADS, PAGE, ceil_div
 from suite_entry import use_local_msa
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_scale_option(parser)
     parser.add_argument("--phase", choices=("prefill", "decode", "compress"), required=True)
     parser.add_argument("--b", type=int, required=True)
     parser.add_argument("--s_q", type=int, required=True, help="New tokens per request")
@@ -38,8 +37,8 @@ def main():
     width = ceil_div(sk, PAGE)
     pages = torch.arange(batch * width, dtype=torch.int32).view(batch, width).to(device)
     offsets = (torch.arange(batch + 1, dtype=torch.int32) * sq).to(device)
-    cache_shape = (batch * width, PAGE // BLOCK * CENTERS, DIM)
-    scale_shape = (batch * width, scales_per_page(args.scale_dim))
+    cache_shape = (batch * width, CENTERS_PER_PAGE, DIM)
+    scale_shape = cache_shape[:2]
     fp8 = torch.float8_e4m3fn
     if args.phase == "compress":
         raw = rand((batch * sq, DIM), torch.bfloat16)

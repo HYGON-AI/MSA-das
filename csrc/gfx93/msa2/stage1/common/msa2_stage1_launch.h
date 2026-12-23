@@ -61,8 +61,8 @@ struct ScoreParams {
     float alpha;
 };
 
-void launch_compress_fp8(const CompressParams& params, int grid, int scale_dim, hipStream_t stream);
-void launch_prefill_fp8(const ScoreParams& params, int block_m, int splits, int scale_dim, hipStream_t stream);
-void launch_decode_fp8(const ScoreParams& params, int scale_dim, hipStream_t stream);
+void launch_compress_fp8(const CompressParams& params, int grid, hipStream_t stream);
+void launch_prefill_fp8(const ScoreParams& params, int block_m, int splits, hipStream_t stream);
+void launch_decode_fp8(const ScoreParams& params, hipStream_t stream);
 
 }  // namespace msa2_stage1

@@ -138,7 +138,7 @@ python3 tests/msa2_test/938/test_msa2_stage3_prefill_fp8.py -q
 python3 tests/msa2_test/938/test_msa2_stage3_decode_fp8.py -q
 ```
 
-Stage1 覆盖 D128 和 D512 两种量化粒度，跨阶段联测默认用 D128。Stage2 默认包含 Top128、Expand 和上游联测。只测 Top128 时追加 `-k 'topk and not stage1_to'`。Stage3 脚本默认包含三阶段联测，只测 Stage3 时追加 `-k 'not chain'`。
+Stage1 和跨阶段联测均使用 D128，每个压缩中心独立量化。Stage2 默认包含 Top128、Expand 和上游联测。只测 Top128 时追加 `-k 'topk and not stage1_to'`。Stage3 脚本默认包含三阶段联测，只测 Stage3 时追加 `-k 'not chain'`。
 
 ## 性能测试
 
@@ -163,7 +163,7 @@ python3 tests/msa2_test/938/benchmark_msa2_stage1_fp8.py --suite quick --device 
 python3 tests/msa2_test/938/benchmark_msa2_stage2.py \
     --batch 4 --q-len 1 --kv-tokens 16384 --include-score
 python3 tests/msa2_test/938/benchmark_msa2_stage3_fp8.py \
-    --phase both --indices stage2 --scale-dim 128 --splits 0
+    --phase both --indices stage2 --splits 0
 ```
 
 | 脚本 | 计时范围和常用参数 |
@@ -172,7 +172,7 @@ python3 tests/msa2_test/938/benchmark_msa2_stage3_fp8.py \
 | Stage2 | 默认用 Stage1 生成的分数测 Exact Top128。`--include-score` 另外测打分和 Top128 串联，不含压缩。 |
 | Stage3 | `--indices stage2` 在计时前运行 Stage1 和 Stage2。计时只包含 Attention 和需要时的 Combine。Prefill 固定单片，Decode 可用 `--splits 0 1 2 4 8 16` 对比自动和手动分片。 |
 
-三个 MSA2 性能脚本均支持 `--help` 和 `--csv 文件路径`。Stage1、Stage2 默认用 D128。Stage3 脚本默认用合成索引，使用真实选块时默认 D512，示例显式指定 D128。
+三个 MSA2 性能脚本均支持 `--help` 和 `--csv 文件路径`。Stage3 脚本默认使用合成索引。
 
 ## MSA 调用
 
@@ -258,7 +258,7 @@ print(out.shape, out.dtype)  # [32, 128, 192], torch.bfloat16
 <details>
 <summary>MSA2 缓存、量化和分片参数</summary>
 
-- 索引 K 和主 KV 每个物理页均对应 128 个原始 token。索引 K 缓存为 `[P, 32, 128]`，`P` 是物理页数。连续 FP32 `k_scale` 的形状决定量化粒度。`[P, 32]` 表示每中心一个 scale（D128），`[P, 8]` 表示每块一个 scale（D512）。切换粒度时需重新压缩并重新捕获 Graph。
+- 索引 K 和主 KV 每个物理页均对应 128 个原始 token。索引 K 缓存为 `[P, 32, 128]`，`P` 是物理页数。Stage1 只支持 D128，每个中心的 128 个元素共享一个 scale。必须传入连续 FP32 `k_scale [P, 32]`。若旧缓存布局不匹配，需从原始 BF16 index K 重新压缩并重新捕获 Graph。
 - 示例中的张量在同一设备上连续存放。累计偏移、长度和页表为 int32。`cu_seqlens_k` 和 `cu_seqlens_q` 分别表示本轮追加的 K 和查询 Q 的累计偏移。`past_lens` 是追加前的 KV 长度，`seq_lens` 是追加后的长度。索引 K 与主 KV 可以使用不同的页表。
 - 压缩时传入旋转位置编码后的 BF16 `index_k [total_new, 128]` 和池化权重 `compress_query [128]`。每 4 个 token 做一次 Softmax 池化。缓存原地更新，`raw_tail [B, 16, 128]` 每行只使用前 `past_lens % 16` 个 token。试探追加若只接受部分 token，需用原始尾块和已接受的 K 重新执行追加。
 - 打分时传入 FP8 E4M3FN `q [R, 16, 128]`。`score` 的列数是 `ceil(max_kv_len / 16)` 向上对齐到 32，默认按页表容量计算。不可见块和强制保留块的分数均为 `-inf`。自定义 `init_blocks` 和 `local_blocks` 时，Stage1 与 Stage2 必须使用相同的值。
@@ -266,7 +266,7 @@ print(out.shape, out.dtype)  # [32, 128, 192], torch.bfloat16
 - 自动分片按主 KV 容量和总查询行数 `R` 选择。平均每请求超过 16 行 Q 时使用单片。短 Q 且 `R=1` 或 `R=2` 时，KV 容量超过 1024 个 token 会自动使用 16 片。例如 B1/Q1、B2/Q1 和 B1/Q2 都能触发。KV 容量按主缓存布局估算，实际有效长度仍由设备端读取。
 - 对满 Top128 的短 Q，`R=3～7` 用 8 片，`R=8～31` 用 4 片（`R=18` 用 2 片），`R=32～36` 用 2 片，`R≥37` 用单片。不同档位的 P8 量化舍入可能不同。
 - 预分配时用 `msa2_stage3_num_splits(R, B, kv_tokens)` 查询实际分片数 `S`。分页时传 `page_table.size(1) * 128` 作为容量，连续布局且 `B > 0` 时传 `kv.size(0) // B`。`S > 1` 时可提供 FP32 `partial_o [R, S, 128, 192]` 和 `partial_lse [R, S, 128]`。从 8 片切到 16 片时，每行工作区从 772 KiB 增至 1544 KiB，需按新 `S` 分配并重新捕获 Graph。独立合并入口是 `msa2_stage3_combine_fp8`。
-- 需要采集 Stage1 指令时，可在已配置 xprof 的环境中运行 `bash run_stage1_perf_xprof.sh prefill 1 2048 16384 128`。末尾参数为量化粒度，默认结果目录为 `out/stage1/`。
+- 需要采集 Stage1 指令时，可在已配置 xprof 的环境中运行 `bash run_stage1_perf_xprof.sh prefill 1 2048 16384`。默认结果目录为 `out/stage1/`。
 
 </details>
 
@@ -301,7 +301,7 @@ Python 导出见 [msa/__init__.py](msa/__init__.py)。MSA 的 [索引接口](msa
 
 - [Prefill 调度](csrc/gfx93/msa2/stage1/common/msa2_stage1_block_max.cu) 依次尝试 BM256、128、64，分别处理 16、8、4 行 Q。同一请求的 4 个 wave 可共享 16 KiB LDS 中的 128 个中心。设 `N = R × score_stride`，其中 `score_stride` 为每行分数的列数。N ≤ 2¹⁹ 时每 CU 目标为 4 个 CTA，2¹⁹ < N ≤ 2²⁰ 时为 8，2²⁰ < N < 2²³ 时为 16，N ≥ 2²³ 时为 32。
 - [Decode / Verify](csrc/gfx93/msa2/stage1/decode/msa2_stage1_decode_fp8_gfx938.cu) 按请求内的行数复用 K。令 `P = score_stride / 8`。平均每请求至少 4 行且 `R × P > 1024` 时每组 4 行，否则平均至少 2 行且 `R × P > 256` 时每组 2 行，其余逐行处理。每个 CTA 有 4 个 wave，各用 4 KiB LDS，在计算当前页时预取下一页。
-- [打分原语](csrc/gfx93/msa2/stage1/common/msa2_stage1_score.cuh) 在 D128 模式下先按每个中心的 scale 恢复分数，再比较不同中心。D512 模式在块内取最大值后乘块 scale。Prefill 的 D128 与 D512 分别以 K 和 Q 作为 MMAC 的第一个输入，Decode 两种模式均以 K 在前。
+- [打分原语](csrc/gfx93/msa2/stage1/common/msa2_stage1_score.cuh) 在 Prefill、Decode 和 Verify 中均以 K 作为 MMAC 的第一个输入。每个 lane 先对同一中心的 4 个 head 取最大值，乘回该中心的 scale，再用 DPP 比较同块的 4 个中心，最后合并 4 组 head 的结果。
 
 </details>
 

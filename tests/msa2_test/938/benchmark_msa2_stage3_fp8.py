@@ -16,8 +16,6 @@ def parse_args():
     parser.add_argument("--layout", choices=("paged", "flat"), default="paged")
     parser.add_argument("--indices", choices=("spread", "stage2"), default="spread",
                         help="spread blocks uniformly or run Stage1 and Stage2 once before timing Stage3")
-    parser.add_argument("--scale-dim", type=int, choices=(128, 512), default=512,
-                        help="Stage1 index K scale granularity for --indices stage2 (default 512)")
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--prefill-q", type=int, default=32, help="prefill queries per request")
     parser.add_argument("--decode-q", type=int, default=1, help="decode/verify queries per request")
@@ -39,23 +37,23 @@ def parse_args():
     return args
 
 
-def stage2_indices(phase, batch, q_len, kv_len, device, scale_dim=512):
+def stage2_indices(phase, batch, q_len, kv_len, device):
     """Compute logical block IDs using the same synthetic index inputs as the Stage1 benchmark."""
     import msa
     from benchmark_msa2_stage1_fp8 import prepare, uniform
 
     case = uniform(phase, batch, q_len, kv_len, "random")
-    options = argparse.Namespace(seed=2026, shared_prefix=0, scale_dim=scale_dim)
+    options = argparse.Namespace(seed=2026, shared_prefix=0)
     _, calls = prepare(case, options, torch, msa, device)
     return msa.msa2_stage2_topk_select(*calls["score"]())
 
 
-def make_case(batch, q_len, kv_len, layout, device, *, indices="spread", phase="prefill", scale_dim=512):
+def make_case(batch, q_len, kv_len, layout, device, *, indices="spread", phase="prefill"):
     rows = batch * q_len
     position = torch.arange(kv_len - q_len, kv_len, dtype=torch.int32, device=device).repeat(batch)
     visible = position // 16 + 1
     if indices == "stage2":
-        ids, lengths = stage2_indices(phase, batch, q_len, kv_len, device, scale_dim)
+        ids, lengths = stage2_indices(phase, batch, q_len, kv_len, device)
         if not torch.equal(lengths, visible.clamp_max(128)):
             raise RuntimeError("unexpected Stage2 selection lengths")
         frontier = ids.gather(1, (lengths.long() - 1)[:, None]).squeeze(1)
@@ -120,7 +118,6 @@ def benchmark(args, device):
         q_len = args.prefill_q if phase == "prefill" else args.decode_q
         inputs, address, p_scale, active = make_case(
             args.batch, q_len, args.kv_tokens, args.layout, device, indices=args.indices, phase=phase,
-            scale_dim=args.scale_dim,
         )
         rows = args.batch * q_len
         kv_capacity = (
@@ -155,8 +152,7 @@ def benchmark(args, device):
                 kv_tokens=args.kv_tokens, splits=splits, attended_tokens=active, p50_us=p50,
                 p90_us=p90, combine_p50_us=combine_p50, useful_tflops=useful_tflops,
                 warmup=args.warmup, samples=args.samples, calls_per_replay=args.calls_per_replay,
-                indices=args.indices, scale_dim=args.scale_dim if args.indices == "stage2" else None,
-                requested_splits=requested,
+                indices=args.indices, requested_splits=requested,
             )
             records.append(record)
             print(
@@ -181,7 +177,7 @@ def main():
     use_local_msa()
     from msa import cuda
 
-    scale = f" D{args.scale_dim}" if args.indices == "stage2" else ""
+    scale = " D128" if args.indices == "stage2" else ""
     print(f"{props.name} {arch} HIP {torch.version.hip}  {cuda.__file__}  "
           f"indices={args.indices}{scale}", flush=True)
     with torch.cuda.device(device):

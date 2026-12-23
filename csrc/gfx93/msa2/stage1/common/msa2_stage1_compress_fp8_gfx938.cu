@@ -64,9 +64,9 @@ __device__ __forceinline__ uint8_t encode_fp8(float value, float scale) {
     return c10::Float8_e4m3fn(fminf(kFp8Max, fmaxf(-kFp8Max, scaled))).x;
 }
 
-template<int ScaleDim>
 __device__ __forceinline__ void pool_and_quantize(
     const CompressParams& p, Append append, int request, int block) {
+    static_assert(kWaves == kCentersPerBlock && kHeadDim == 2 * kWaveSize);
     const int center = threadIdx.x / kWaveSize;
     const int lane = threadIdx.x % kWaveSize;
     constexpr int kWindow = kBlockTokens / kCentersPerBlock;
@@ -118,33 +118,20 @@ __device__ __forceinline__ void pool_and_quantize(
     }
     const float rounded_low = static_cast<float>(c10::BFloat16(pooled_low));
     const float rounded_high = static_cast<float>(c10::BFloat16(pooled_high));
-    // D128 is local to one wave. Only D512 needs all four centers.
-    float amax = wave_amax(fmaxf(fabsf(rounded_low), fabsf(rounded_high)));
-    if constexpr (ScaleDim == 512) {
-        static_assert(kWaves == kCentersPerBlock && kCentersPerBlock == 4);
-        __shared__ float peaks[kCentersPerBlock];
-        if (lane == 0) peaks[center] = amax;
-        __syncthreads();
-        amax = fmaxf(fmaxf(peaks[0], peaks[1]), fmaxf(peaks[2], peaks[3]));
-    }
+    const float amax = wave_amax(fmaxf(fabsf(rounded_low), fabsf(rounded_high)));
     const float scale = amax == 0.0f ? 1.0f :
         fmaxf(amax / 448.0f, 0x1.0p-126f);
     const int64_t output = center_index(physical_page(p.pages, request, block), block, center);
     auto* codes = p.k_cache + output * kHeadDim;
     codes[lane] = encode_fp8(rounded_low, scale);
     codes[lane + kWaveSize] = encode_fp8(rounded_high, scale);
-    if constexpr (ScaleDim == 128) {
-        if (lane == 0) p.k_scale[output] = scale;
-    } else {
-        if (threadIdx.x == 0) p.k_scale[output / kCentersPerBlock] = scale;
-    }
+    if (lane == 0) p.k_scale[output] = scale;
 }
 
 #pragma float_control(pop)
 
 #endif  // __gfx938__
 
-template<int ScaleDim>
 __global__ void stage1_compress_fp8_gfx938(CompressParams p) {
 #if defined(__gfx938__)
     const int request = p.tiles_per_request == 1 ? blockIdx.x : blockIdx.x / p.tiles_per_request;
@@ -168,7 +155,7 @@ __global__ void stage1_compress_fp8_gfx938(CompressParams p) {
     if (begin < p.total_new) fresh += static_cast<int64_t>(begin) * kHeadDim;
     const Append append{fresh, p.raw_tail + tail_offset, past};
     if (first_block + tile < complete_blocks) {
-        pool_and_quantize<ScaleDim>(p, append, request, first_block + tile);
+        pool_and_quantize(p, append, request, first_block + tile);
     }
     // A separate output tail preserves the accepted prefix across draft
     // verification. Only the final incomplete block's prefix is live.
@@ -187,12 +174,8 @@ __global__ void stage1_compress_fp8_gfx938(CompressParams p) {
 
 }  // namespace
 
-void launch_compress_fp8(const CompressParams& params, int grid, int scale_dim, hipStream_t stream) {
-    if (scale_dim == 128) {
-        stage1_compress_fp8_gfx938<128><<<grid, kThreads, 0, stream>>>(params);
-    } else {
-        stage1_compress_fp8_gfx938<512><<<grid, kThreads, 0, stream>>>(params);
-    }
+void launch_compress_fp8(const CompressParams& params, int grid, hipStream_t stream) {
+    stage1_compress_fp8_gfx938<<<grid, kThreads, 0, stream>>>(params);
 }
 
 }  // namespace msa2_stage1

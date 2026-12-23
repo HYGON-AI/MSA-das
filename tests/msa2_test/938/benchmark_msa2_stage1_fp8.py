@@ -13,6 +13,7 @@ from suite_entry import use_local_msa
 
 
 PAGE, BLOCK, DIM, HEADS, CENTERS = 128, 16, 128, 16, 4
+CENTERS_PER_PAGE = PAGE // BLOCK * CENTERS
 INIT_BLOCKS, LOCAL_BLOCKS = 1, 9
 
 # Request lengths from test_msa128_stage1_prefill_fp8_acc_bench.py.
@@ -91,16 +92,7 @@ def page_layout(case, prefix_tokens, seed):
     return table, next_page, prefix * PAGE, shared * PAGE
 
 
-def scales_per_page(scale_dim):
-    return (PAGE // BLOCK) * CENTERS * DIM // scale_dim
-
-
-def add_scale_option(parser):
-    parser.add_argument("--scale-dim", type=int, choices=(128, 512), default=128,
-                        help="FP8 index K elements per FP32 scale (default 128)")
-
-
-def workload(case, pool_pages, prefix, scale_dim=128):
+def workload(case, pool_pages, prefix):
     total_q = sum(case.q_lens)
     max_kv = max(case.kv_lens)
     stride = ceil_div(ceil_div(max_kv, BLOCK), 32) * 32
@@ -123,15 +115,14 @@ def workload(case, pool_pages, prefix, scale_dim=128):
         "useful_qk_flops": rankable * 2 * HEADS * CENTERS * DIM,
         "physical_pages": pool_pages,
         "shared_prefix_tokens": prefix,
-        "scale_dim": scale_dim,
-        "cache_bytes": pool_pages * ((PAGE // BLOCK) * CENTERS * DIM + 4 * scales_per_page(scale_dim)),
+        "cache_bytes": pool_pages * CENTERS_PER_PAGE * (DIM + 4),
         "score_bytes": total_q * stride * 4,
     }
 
 
 def prepare(case, args, torch, msa, device):
     table, pool_pages, prefix, shared = page_layout(case, args.shared_prefix, args.seed)
-    info = workload(case, pool_pages, shared, args.scale_dim)
+    info = workload(case, pool_pages, shared)
     generator = torch.Generator(device=device).manual_seed(args.seed)
     batch = len(case.q_lens)
     bf16 = torch.bfloat16
@@ -147,8 +138,8 @@ def prepare(case, args, torch, msa, device):
         return torch.randn((count, DIM), dtype=bf16, device=device, generator=generator)
 
     pages = ints(table)
-    cache = torch.empty((pool_pages, PAGE // BLOCK * CENTERS, DIM), dtype=fp8, device=device)
-    scales = torch.empty((pool_pages, scales_per_page(args.scale_dim)), dtype=torch.float32, device=device)
+    cache = torch.empty((pool_pages, CENTERS_PER_PAGE, DIM), dtype=fp8, device=device)
+    scales = torch.empty((pool_pages, CENTERS_PER_PAGE), dtype=torch.float32, device=device)
     tail = torch.empty((batch, BLOCK, DIM), dtype=bf16, device=device)
     probe = rand_k(1)[0]
 
@@ -236,7 +227,6 @@ def measure(call, args, cuda, flush):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    add_scale_option(parser)
     parser.add_argument("--suite", choices=("quick", "framework", "sweep"), default="framework")
     parser.add_argument("--phase", choices=("all", "prefill", "decode", "verify"), default="all")
     parser.add_argument("--case", action="append", help="run labels containing any supplied substring")
@@ -272,9 +262,9 @@ def main(argv=None):
     if args.dry_run:
         for case in cases:
             _, n_pages, _, shared = page_layout(case, args.shared_prefix, args.seed)
-            info = workload(case, n_pages, shared, args.scale_dim)
+            info = workload(case, n_pages, shared)
             print(f"{case.label:<45} Q={case.q_lens} KV={case.kv_lens} "
-                  f"complete={info['completed_blocks']} shared={shared} D{args.scale_dim}")
+                  f"complete={info['completed_blocks']} shared={shared} D128")
         print(f"{len(cases)} cases")
         return 0
 
@@ -292,7 +282,7 @@ def main(argv=None):
     torch.cuda.set_device(device)
     print(f"{device} {arch} {properties.name} | torch={torch.__version__} HIP={torch.version.hip}")
     print(f"extension={msa.cuda.__file__}")
-    print(f"{args.mode}, D{args.scale_dim}, warmup={args.warmup}, samples={args.samples}x{args.inner}, "
+    print(f"{args.mode}, D128, warmup={args.warmup}, samples={args.samples}x{args.inner}, "
           f"flush={args.flush_mib} MiB | latency in us")
     print(f"{'case':<45} {'blocks':>8} {'compress':>11} {'score':>11} {'combined':>11} {'QK TF/s':>9}")
     flush = (torch.empty(args.flush_mib * 1024**2, dtype=torch.int8, device=device)

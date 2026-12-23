@@ -114,12 +114,12 @@ __device__ __forceinline__ float max4(Accumulator a) {
 }
 
 // A K-first lane holds four heads for one center. The same lane in
-// panel 1 owns the center 16 slots later. D512 needs just the output scale.
-template<int ScaleDim> struct PageScale;
-template<> struct PageScale<128> { float panel[kPanels]; };
-template<> struct PageScale<512> { float block; };
+// panel 1 owns the center 16 slots later.
+struct PageScale {
+    float panel[kPanels];
+};
 
-__device__ __forceinline__ PageScale<128> center_scales(const ScoreParams& p, int id, int lane) {
+__device__ __forceinline__ PageScale center_scales(const ScoreParams& p, int id, int lane) {
     const float* base = p.k_scale + int64_t(id) * kCentersPerPage;
     asm("" : "+s"(base));
     using GlobalFloat = const float __attribute__((address_space(1)));
@@ -136,15 +136,14 @@ __device__ __forceinline__ float restore_scale(float best, float scale) {
 
 // Reduce a lane, then four adjacent lanes. Only positive scales may
 // move past a max, and only over values that share that scale.
-template<int ScaleDim, int Rows>
+template<int Rows>
 __device__ __forceinline__ float reduce_centers(
-    const Accumulator (&dots)[Rows], const PageScale<ScaleDim>& scale, int panel, int lane) {
+    const Accumulator (&dots)[Rows], const PageScale& scale, int panel, int lane) {
     static_assert(Rows == 1 || Rows == 2 || Rows == 4);
     float h[Rows];
     #pragma unroll
     for (int i = 0; i < Rows; ++i) {
-        h[i] = max4(dots[i]);
-        if constexpr (ScaleDim == 128) h[i] = restore_scale(h[i], scale.panel[panel]);
+        h[i] = restore_scale(max4(dots[i]), scale.panel[panel]);
     }
     if constexpr (Rows == 4) {
         asm volatile(
@@ -189,7 +188,7 @@ __device__ __forceinline__ int block_in_page(int lane) {
     return (lane / kCentersPerBlock) % kBlocksPerPage;
 }
 
-template<bool KFirst, int Rows>
+template<int Rows>
 __device__ __forceinline__ void panel_dots(
     const Panel (&query)[Rows], const Panel& key, Accumulator (&dots)[Rows]) {
     #pragma unroll
@@ -199,43 +198,21 @@ __device__ __forceinline__ void panel_dots(
             const auto q = query[i].half[step / 2].i8x8[step % 2];
             const auto k = key.half[step / 2].i8x8[step % 2];
             dots[i] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
-                KFirst ? k : q, KFirst ? q : k, dots[i], true, false);
+                k, q, dots[i], true, false);
         }
     }
 }
 
-template<bool KFirst, int ScaleDim, int Rows>
+template<int Rows>
 __device__ __forceinline__ void local_max(
-    const Panel (&query)[Rows], const Panel (&keys)[kPanels], const PageScale<ScaleDim>& scale,
+    const Panel (&query)[Rows], const Panel (&keys)[kPanels], const PageScale& scale,
     float (&values)[kPanels], int lane) {
-    static_assert(KFirst || ScaleDim == 512);
     #pragma unroll
     for (int t = 0; t < kPanels; ++t) {
         Accumulator dots[Rows]{};
-        panel_dots<KFirst>(query, keys[t], dots);
+        panel_dots(query, keys[t], dots);
         values[t] = reduce_centers(dots, scale, t, lane);
     }
-}
-
-// D512 Prefill and grouped Decode use Q first and lit=1. Each lane holds one head's scores for four centers.
-// The 16 heads stay in one DPP row. Bits [5:4] select a block within a
-// panel, bit 2 selects the panel, bits [1:0] select the query.
-__device__ __forceinline__ int q_first_block(int lane) {
-    static_assert(kQHeads == 16 && kCentersPerBlock == 4 && kBlocksPerPage == 8);
-    return (lane >> 4) + (lane & 4);
-}
-
-// The remaining head groups are four lanes apart. Rotate by four and
-// merge the high panel into odd banks, then rotate by eight. Bit 3 is
-// redundant in the result so only lanes with that bit clear write scores.
-__device__ __forceinline__ float finish_q_first(float lo, float hi) {
-    asm volatile("s_nop 1\n\t"
-                 "v_max_f32_dpp %0, %0, %0 row_ror:4 row_mask:0xf bank_mask:0xf\n\t"
-                 "v_max_f32_dpp %0, %1, %1 row_ror:4 row_mask:0xf bank_mask:0xa\n"
-                 : "+&v"(lo) : "v"(hi));
-    asm volatile("s_nop 1\n\tv_max_f32_dpp %0, %0, %0 row_ror:8 row_mask:0xf bank_mask:0xf\n"
-                 : "+v"(lo));
-    return lo;
 }
 
 // K-first MMAC leaves four head groups per center. Bit 4 chooses
@@ -264,24 +241,19 @@ __device__ __forceinline__ void reduce_head_groups(float (&values)[N][kPanels], 
     for (int j = 0; j < N; ++j) values[j][0] = max2(picked[j], opposite[j]);
 }
 
-// K-first, one page for Decode / Verify or a D128 Prefill edge.
-template<int ScaleDim, int Rows>
+// K-first, one page for Decode / Verify or a Prefill edge.
+template<int Rows>
 __device__ __forceinline__ void score_page(
-    const Panel (&query)[Rows], const Panel (&keys)[kPanels], const PageScale<ScaleDim>& scale,
+    const Panel (&query)[Rows], const Panel (&keys)[kPanels], const PageScale& scale,
     int lane, int block, int init, int end, float alpha, float* output, int live_rows = Rows) {
     static_assert(kPanels == 2 && kCentersPerBlock == 4 && kBlocksPerPage == 8);
     float values[1][kPanels];
-    local_max<true>(query, keys, scale, values[0], lane);
+    local_max(query, keys, scale, values[0], lane);
     reduce_head_groups(values, lane);
     const float best = values[0][0];
-    // Require the scale before masking writer lanes. Otherwise AICC emits
-    // an extra vmcnt(0) between the score store and the next page read.
-    if constexpr (ScaleDim == 512) asm volatile("" :: "v"(scale.block));
     if (lane < 32 && (lane & 3) < live_rows) {
         const int b = block + block_in_page(lane);
-        float result = best;
-        if constexpr (ScaleDim == 512) result = restore_scale(best, scale.block);
-        output[b] = (b >= init && b < end) ? result * alpha : -INFINITY;
+        output[b] = (b >= init && b < end) ? best * alpha : -INFINITY;
     }
 }
 
