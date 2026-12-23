@@ -5,6 +5,7 @@ namespace {
 
 #if defined(__gfx938__)
 
+template<bool Packed>
 __device__ __forceinline__ BlockMap resolve_split_blocks(
     const AttentionParams& p, const Row& row, const int* indices, int lane,
     int begin, int end, int steps, bool tail_first, int forecast) {
@@ -12,27 +13,42 @@ __device__ __forceinline__ BlockMap resolve_split_blocks(
     // split, in traversal order, including a possible tail at step 0.
     const int step = begin + lane / kBlocksPerTile;
     const int slot = tile_index(step, steps, tail_first) * kBlocksPerTile + lane % kBlocksPerTile;
-    const int id = row.length == kTopK && !tail_first ? forecast :
-                    (step < end && slot < row.length ? indices[slot] : -1);
+    int id;
+    if (row.length == kTopK && (tail_first || p.splits >= 4)) {
+        // The prefetch starts one tile early. For normal order the next
+        // eight lanes have our IDs. S=2 needs all 64 lanes, so fall back
+        // to exact loads in that case and for variable-length selections.
+        const int source = (lane + kBlocksPerTile) & (kWave - 1);
+        id = tail_first ? forecast : __builtin_amdgcn_ds_bpermute(4 * source, forecast);
+    } else {
+        id = step < end && slot < row.length ? indices[slot] : -1;
+    }
     int page = -1;
-    if (p.page_table) {
+    if (Packed || p.page_table) {
         const uint32_t logical = static_cast<uint32_t>(id) / kBlocksPerPage;
         if (logical < p.page_width) page = p.page_table[row.request * p.page_width + logical];
     }
-    const Block b = step < end ? resolve_block<true>(p, row, indices, slot, id, page) : Block{0, 0};
+    const Block b = step < end ? resolve_block<true, Packed>(p, row, indices, slot, id, page) : Block{0, 0};
     const uint64_t full = __ballot(b.count == kBlockTokens);
     return {b, b, full, full};
 }
 
 #endif  // __gfx938__
 
+enum class DecodeMode { Direct, Compact, Split, SingleTile };
+
 // Short queries may also run without splitting. Keep those CTAs here so
 // single-split decode can be tuned independently of the prefill traversal.
-template<bool Split, int HeadGroups, bool DoubleBuffer = false, bool Compact = false,
-         bool Prioritize = !DoubleBuffer>
+template<DecodeMode Mode, int HeadGroups, bool DoubleBuffer = false, bool Packed = false,
+         bool Prioritize = !DoubleBuffer && Mode != DecodeMode::SingleTile>
 __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
 #if defined(__gfx938__)
-    static_assert(!Compact || (!Split && !DoubleBuffer && HeadGroups == 2));
+    constexpr bool Compact = Mode == DecodeMode::Compact;
+    constexpr bool SingleTile = Mode == DecodeMode::SingleTile;
+    constexpr bool Split = Mode == DecodeMode::Split || SingleTile;
+    static_assert(!Packed || Split);
+    static_assert(!Compact || (!DoubleBuffer && HeadGroups == 2));
+    static_assert(!SingleTile || (Split && !DoubleBuffer && kTopK == 16 * kBlocksPerTile));
     constexpr bool half_heads = HeadGroups == 1;
     const int row = Split ? blockIdx.y : p.rows - 1 - blockIdx.x;
     const int split = Split ? blockIdx.x / (half_heads ? 2 : 1) : 0;
@@ -45,10 +61,11 @@ __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
     __shared__ Panel storage[DoubleBuffer ? 2 : 1][slots];
 
     const int* ids = p.indices + static_cast<int64_t>(row) * kTopK;
-    // Overlap the common full-row ID fetch with Q and the row metadata.
-    // Inactive lanes wrap inside the 128-slot row and never contribute.
-    const int shift = Split ? __builtin_ctz(p.splits) : 0;
-    const int slot = ((kTopK * split) >> shift) + lane;
+    // Fetch the tail-first order while Q and row metadata are in flight.
+    // S=16 needs just two groups of eight IDs for both possible orders.
+    const int shift = SingleTile ? 4 : (Split ? __builtin_ctz(p.splits) : 0);
+    const int local = SingleTile ? lane % (2 * kBlocksPerTile) : lane;
+    const int slot = ((kTopK * split) >> shift) + local - kBlocksPerTile;
     const int forecast = Split ? ids[slot & (kTopK - 1)] : -1;
     Query<HeadGroups> query;
     const auto* q = p.q + (static_cast<int64_t>(row) * kHeads + first_head) * (kQkDim / kPack);
@@ -74,7 +91,7 @@ __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
     if (begin < end) {
         BlockMap blocks;
         if constexpr (Split) {
-            blocks = resolve_split_blocks(p, r, ids, lane, begin, end, steps, tail_first, forecast);
+            blocks = resolve_split_blocks<Packed>(p, r, ids, lane, begin, end, steps, tail_first, forecast);
             if constexpr (!half_heads) load_query(q, storage[0], wave, lane, query);
         } else {
             blocks = finish_query<Compact, false>(p, r, ids, q, storage[0], wave, lane, query);
@@ -88,12 +105,15 @@ __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
 
         FirstTile initial{};
         if constexpr (Compact || DoubleBuffer)
-            initial = prefetch_first<Compact, false>(p.kv, storage[0], blocks, first_block(begin), wave, lane);
+            initial = prefetch_first<Compact, Packed>(p.kv, storage[0], blocks, first_block(begin), wave, lane);
         uint32_t prefetched_mask = initial.mask;
 
         PVGroup<HeadGroups> pending[2];
         bool have_pending = false;
-        for (int step = begin; step < end; ++step) {
+        // With 16 splits a nonempty slice holds exactly one N128 tile.
+        // Expose that bound to remove the loop and the LDS reuse barrier.
+        const int limit = SingleTile ? begin + 1 : end;
+        for (int step = begin; step < limit; ++step) {
             const int first = first_block(step);
             const bool first_compact = Compact && step == begin;
             const uint32_t full_mask = (DoubleBuffer || first_compact) ?
@@ -109,7 +129,7 @@ __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
                     const int next = first_block(step + 1);
                     prefetched_mask = blocks.full_mask(next);
                     const bool next_full = prefetched_mask == kFullTileMask;
-                    load_kv_tile<true>(p.kv, storage[1 - buffer], blocks, next, next_full, wave, lane);
+                    load_kv_tile<true, Packed>(p.kv, storage[1 - buffer], blocks, next, next_full, wave, lane);
                 }
             }
             if (first_compact ? initial.empty : !full && blocks.empty(first)) continue;
@@ -118,7 +138,7 @@ __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
                 hi_block = first_compact ? initial.hi :
                     load_compact_tile<false>(p.kv, tile, blocks, first, full, wave, lane, true);
             } else if constexpr (!DoubleBuffer) {
-                load_kv_tile<false>(p.kv, tile, blocks, first, full, wave, lane, have_pending);
+                load_kv_tile<false, Packed>(p.kv, tile, blocks, first, full, wave, lane, have_pending);
             }
             if (have_pending) finish_pv<Split, Compact, Prioritize>(pending, numerator, Compact);
             if constexpr (!DoubleBuffer) wait_kv_tile<Compact>();
@@ -127,7 +147,7 @@ __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
             PVGroup<HeadGroups> early[2];
             compute_qk<Split, Compact, false, Prioritize>(p, tile, query, wave, lane, hi_block, full,
                                                           have_pending, pending, numerator, early, scores);
-            update_softmax<Split, Compact>(
+            update_softmax<Split, Compact, false, SingleTile>(
                 blocks, first, octet, full_mask, tile, alpha, p_scale, scores, numerator,
                 maximum, denominator, early, pending);
             start_pv<Split, Compact, Prioritize>(tile, early, pending, numerator);
@@ -145,39 +165,56 @@ __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
 #endif
 }
 
+template<bool Packed>
+void launch_split(const AttentionParams& p, int compute_units, hipStream_t stream) {
+    // BM64 uses two CTAs per split. Double-buffer only if each CTA
+    // can have an entire CU and there is a second tile to prefetch.
+    const int half_head_limit = compute_units / p.splits;
+    const bool half_heads = p.rows <= half_head_limit;
+    const dim3 grid(p.splits * (half_heads ? 2 : 1), p.rows);
+    if (p.splits == 16) {
+        if (half_heads)
+            decode_kernel<DecodeMode::SingleTile, 1, false, Packed><<<grid, 256, 0, stream>>>(p);
+        else
+            decode_kernel<DecodeMode::SingleTile, 2, false, Packed><<<grid, 256, 0, stream>>>(p);
+    } else if (p.rows <= half_head_limit / 2) {
+        decode_kernel<DecodeMode::Split, 1, true, Packed><<<grid, 256, 0, stream>>>(p);
+    } else if (half_heads) {
+        decode_kernel<DecodeMode::Split, 1, false, Packed><<<grid, 256, 0, stream>>>(p);
+    } else if (3LL * p.rows * p.splits <= 4LL * compute_units) {
+        // Normal priority for the first BM128 grids (76-96 CTAs with S=4).
+        decode_kernel<DecodeMode::Split, 2, false, Packed, false><<<grid, 256, 0, stream>>>(p);
+    } else {
+        decode_kernel<DecodeMode::Split, 2, false, Packed><<<grid, 256, 0, stream>>>(p);
+    }
+}
+
 }  // namespace
 
 void launch_decode(const AttentionParams& params, int compute_units, hipStream_t stream) {
-    // Give small grids two CTAs per row/split. Single-split CTAs process
-    // the entire KV selection, so retain BM128 once BM64 would need a
-    // second CTA per CU. Shorter splits benefit from both resident CTAs.
-    const int half_head_limit = compute_units / (params.splits == 1 ? 2 : params.splits);
-    const bool half_heads = params.rows <= half_head_limit;
-    const dim3 grid = params.splits > 1 ?
-        dim3(params.splits * (half_heads ? 2 : 1), params.rows) : dim3(params.rows, 1, half_heads ? 2 : 1);
-    // Double-buffer KV only when the grid fits in one CTA per CU.
-    // Larger grids can use the second 32 KiB for another resident CTA.
     if (params.splits > 1) {
-        if (params.rows <= half_head_limit / 2)
-            decode_kernel<true, 1, true><<<grid, 256, 0, stream>>>(params);
-        else if (half_heads)
-            decode_kernel<true, 1><<<grid, 256, 0, stream>>>(params);
-        // On 72 CUs, the first BM128 grids (76-96 CTAs with S=4)
-        // benefit from normal wave priority. For larger grids, favor
-        // QK (2) and early PV (3) over pending PV (1) under the next MLS.
-        else if (3LL * params.rows * params.splits <= 4LL * compute_units)
-            decode_kernel<true, 2, false, false, false><<<grid, 256, 0, stream>>>(params);
+        // Broadcast a 32-bit physical block number for tightly packed KV.
+        // Q retains its independent alignment checks.
+        constexpr int64_t max_pages = (int64_t{1} << 32) / (kPageTokens / kBlockTokens);
+        if (params.page_table && params.page_stride == kPageTokens * kQkDim &&
+            params.kv_size <= max_pages && (reinterpret_cast<uintptr_t>(params.kv) & 15) == 0)
+            launch_split<true>(params, compute_units, stream);
         else
-            decode_kernel<true, 2><<<grid, 256, 0, stream>>>(params);
-    } else if (half_heads) {
-        decode_kernel<false, 1, true><<<grid, 256, 0, stream>>>(params);
+            launch_split<false>(params, compute_units, stream);
+        return;
+    }
+
+    const bool half_heads = params.rows <= compute_units / 2;
+    const dim3 grid(params.rows, 1, half_heads ? 2 : 1);
+    if (half_heads) {
+        decode_kernel<DecodeMode::Direct, 1, true><<<grid, 256, 0, stream>>>(params);
     } else if (params.rows <= compute_units) {
-        decode_kernel<false, 2, true><<<grid, 256, 0, stream>>>(params);
+        decode_kernel<DecodeMode::Direct, 2, true><<<grid, 256, 0, stream>>>(params);
     } else if (params.rows > 2 * compute_units) {
         // Large single-split grids benefit from three resident CTAs per CU.
-        decode_kernel<false, 2, false, true><<<grid, 256, 0, stream>>>(params);
+        decode_kernel<DecodeMode::Compact, 2><<<grid, 256, 0, stream>>>(params);
     } else {
-        decode_kernel<false, 2><<<grid, 256, 0, stream>>>(params);
+        decode_kernel<DecodeMode::Direct, 2><<<grid, 256, 0, stream>>>(params);
     }
 }
 

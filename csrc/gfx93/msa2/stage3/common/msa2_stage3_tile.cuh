@@ -94,7 +94,7 @@ __device__ __forceinline__ FirstTile prefetch_first(
         if (!result.empty)
             result.hi = load_compact_tile<Packed>(kv, tile, blocks, first, full, wave, lane, false);
     } else {
-        load_kv_tile<true>(kv, tile, blocks, first, full, wave, lane);
+        load_kv_tile<true, Packed>(kv, tile, blocks, first, full, wave, lane);
     }
     return result;
 }
@@ -198,7 +198,7 @@ __device__ __forceinline__ void compute_qk(
     if constexpr (Prioritize) hute::set_warp_priority<0>();
 }
 
-template<bool Split, bool Compact, bool SeparateHeads = false, int HeadGroups>
+template<bool Split, bool Compact, bool SeparateHeads = false, bool Initial = false, int HeadGroups>
 __device__ __forceinline__ void update_softmax(
     const BlockMap& blocks, int first, int octet, uint32_t full_mask, Panel* tile,
     float alpha, float p_scale, Scores<HeadGroups>& scores, Numerator<HeadGroups>& numerator,
@@ -216,14 +216,14 @@ __device__ __forceinline__ void update_softmax(
     #pragma unroll
     for (int m = 0; m < HeadGroups; ++m) maxima[m] = score_max<Split, Compact>(scores[m]);
     Fragment prob[HeadGroups][kGroups];
-    softmax<Split, false>(maxima[0], alpha, p_scale, scores[0], numerator[0],
-                          maximum[0], denominator[0], prob[0]);
+    softmax<Split, false, Initial>(maxima[0], alpha, p_scale, scores[0], numerator[0],
+                                   maximum[0], denominator[0], prob[0]);
     if constexpr (HeadGroups == 2) {
         // For double-buffered BM128 prefill, schedule each reduction as
         // a group. This is a compiler fence, not an LDS rendezvous.
         if constexpr (SeparateHeads) __builtin_amdgcn_sched_barrier(0);
-        softmax<Split, Compact>(maxima[1], alpha, p_scale, scores[1], numerator[1],
-                                maximum[1], denominator[1], prob[1]);
+        softmax<Split, Compact, Initial>(maxima[1], alpha, p_scale, scores[1], numerator[1],
+                                         maximum[1], denominator[1], prob[1]);
     }
 
     #pragma unroll

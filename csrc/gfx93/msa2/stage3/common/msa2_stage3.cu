@@ -36,8 +36,9 @@ bool short_query(int64_t rows, int64_t batch) {
 }
 
 void check_splits(int64_t splits, bool allow_auto = false) {
-    TORCH_CHECK((allow_auto && splits == 0) || splits == 1 || splits == 2 || splits == 4 || splits == 8,
-                "num_splits must be ", allow_auto ? "0 (auto), " : "", "1, 2, 4 or 8");
+    TORCH_CHECK((allow_auto && splits == 0) || splits == 1 || splits == 2 || splits == 4 ||
+                    splits == 8 || splits == 16,
+                "num_splits must be ", allow_auto ? "0 (auto), " : "", "1, 2, 4, 8 or 16");
 }
 
 void check_launch(const char* name) {
@@ -83,18 +84,30 @@ int64_t msa2_stage3_num_splits(int64_t rows, int64_t batch, int64_t kv_tokens) {
     checked_int(batch, "requests");
     TORCH_CHECK(kv_tokens >= 0, "kv_tokens must be nonnegative");
     TORCH_CHECK(rows == 0 || batch > 0, "nonempty q requires at least one request");
-    // The packed API has no phase tag. Keep long prefills on the single-split kernel.
-    if (rows == 0 || !short_query(rows, batch) || rows > 56) return 1;
+    if (rows == 0 || !short_query(rows, batch)) return 1;
 
-    // Measured on 72-CU gfx938, including the FP32 partial writes and Combine.
-    // Only host shape information is available during graph capture.
+    // Measured on 72-CU gfx938, including FP32 partial writes and Combine.
+    // During graph capture use only host shape information.
     constexpr int64_t max_tokens = kTopK * kBlockTokens;
     const auto tokens = std::min(kv_tokens, max_tokens);
     const auto tiles = (tokens + kTileTokens - 1) / kTileTokens;
-    if (tiles <= 1 || (tiles < max_tokens / kTileTokens && rows > 3 * tiles)) return 1;
-    if (rows <= 11 && tiles >= 8) return 8;
-    if (rows <= 44 && tiles >= 4) return 4;
-    return 2;
+    if (tiles <= 1) return 1;
+    // Above eight tiles S=16 saves a second KV iteration. With three
+    // rows it would already issue 96 BM64 CTAs and double Combine traffic.
+    if (rows <= 2 && tiles > 8) return 16;
+
+    if (tiles < max_tokens / kTileTokens) {
+        if (rows > 3 * tiles) return 1;
+        if (rows <= 11 && tiles >= 8) return 8;
+        return tiles >= 4 && rows <= 44 ? 4 : 2;
+    }
+
+    if (rows <= 7) return 8;
+    // At R=18, S=2 fills exactly 72 BM64 CTAs with double-buffered KV.
+    // Above that point S=2 loses double buffering and S=4 uses BM128.
+    if (rows == 18) return 2;
+    if (rows < 32) return 4;
+    return rows <= 36 ? 2 : 1;
 }
 
 Msa2AttentionResult msa2_stage3_attention_fp8(

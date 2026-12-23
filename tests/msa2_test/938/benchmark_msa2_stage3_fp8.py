@@ -22,7 +22,7 @@ def parse_args():
     parser.add_argument("--prefill-q", type=int, default=32, help="prefill queries per request")
     parser.add_argument("--decode-q", type=int, default=1, help="decode/verify queries per request")
     parser.add_argument("--kv-tokens", type=int, default=8192, help="total KV tokens per request")
-    parser.add_argument("--splits", type=int, nargs="+", choices=(0, 1, 2, 4, 8), default=[0, 1, 2, 4, 8],
+    parser.add_argument("--splits", type=int, nargs="+", choices=(0, 1, 2, 4, 8, 16), default=[0, 1, 2, 4, 8],
                         help="decode/verify KV split counts, 0 selects automatically (prefill always uses 1)")
     parser.add_argument("--device", type=int, default=0, help="visible device ordinal")
     parser.add_argument("--warmup", type=int, default=5)

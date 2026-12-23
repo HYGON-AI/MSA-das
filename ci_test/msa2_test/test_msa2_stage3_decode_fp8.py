@@ -11,7 +11,7 @@ from stage3_fp8_reference import (
 from suite_entry import run_correctness_file
 
 
-@pytest.mark.parametrize("splits", [1, 2, 4, 8])
+@pytest.mark.parametrize("splits", [1, 2, 4, 8, 16])
 def test_decode_fp8_paged_and_flat(gfx938, splits):
     check_attention_fp8_protocol(gfx938, prefill=False, splits=splits)
 
@@ -21,11 +21,18 @@ def test_decode_split_policy(gfx938):
 
     assert choose(0, 0) == 1
     assert choose(16, 1) == 4 and choose(17, 1) == 1
-    assert choose(11, 1) == choose(11, 11) == 8
-    assert choose(12, 1) == choose(44, 4) == 4
-    assert choose(45, 5) == choose(56, 7) == 2
-    assert choose(57, 19) == choose(512, 32) == 1
-    assert [choose(1, 1, k) for k in (0, 128, 256, 512, 1024, 16384)] == [1, 1, 2, 4, 8, 8]
+    assert choose(1, 1) == choose(2, 2) == choose(2, 1, 16384) == 16
+    assert choose(3, 1) == choose(7, 7) == 8
+    assert choose(8, 8) == choose(17, 2) == 4
+    assert choose(18, 18) == 2
+    assert choose(19, 19) == choose(31, 31) == 4
+    assert choose(32, 2) == choose(36, 3) == 2
+    assert choose(37, 3) == choose(512, 32) == 1
+    for rows in (1, 2):
+        capacities = (0, 128, 256, 512, 1024, 1025, 2047, 2048)
+        assert [choose(rows, rows, k) for k in capacities] == [1, 1, 2, 4, 8, 16, 16, 16]
+    assert choose(11, 1, 1920) == 8 and choose(12, 1, 1920) == 4
+    assert choose(45, 5, 1920) == 2 and choose(46, 5, 1920) == 1
     assert choose(16, 16, 512) == choose(32, 32, 1024) == 1
     for args in ((1, 0, 128), (-1, 1, 128), (1, 1, -1)):
         with pytest.raises(RuntimeError):
@@ -33,7 +40,9 @@ def test_decode_split_policy(gfx938):
 
 
 @pytest.mark.parametrize(("batch", "q_len", "kv_len", "splits"), [
-    (1, 1, 2048, 8), (4, 3, 2048, 4), (3, 15, 2048, 2), (4, 16, 2048, 1),
+    (1, 1, 1024, 8), (1, 1, 1025, 16), (1, 1, 2048, 16), (2, 1, 2048, 16),
+    (1, 2, 2048, 16), (3, 1, 2048, 8), (8, 1, 2048, 4), (18, 1, 2048, 2),
+    (4, 3, 2048, 4), (2, 16, 2048, 2), (3, 15, 2048, 1), (4, 16, 2048, 1),
     (8, 16, 2048, 1), (10, 16, 2048, 1),  # Short queries with 128 and 160 packed rows.
     (2, 1, 129, 2), (4, 1, 512, 4), (16, 1, 512, 1),
 ])
@@ -53,7 +62,8 @@ def test_decode_auto_split(gfx938, batch, q_len, kv_len, splits):
     kwargs = dict(page_table=pages, p_scale=scales[3], return_lse=True)
     expected = msa2_stage3_attention_fp8(q, cache, *args, **kwargs, num_splits=splits)
     # Exercise the default with internal workspace, and explicit zero with caller buffers.
-    actual = msa2_stage3_attention_fp8(q, cache, *args, **kwargs)
+    # The reference above uses padded pages. Exercise packed KV addressing here.
+    actual = msa2_stage3_attention_fp8(q, cache.contiguous(), *args, **kwargs)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     parts = {}
     if splits > 1:
@@ -66,13 +76,14 @@ def test_decode_auto_split(gfx938, batch, q_len, kv_len, splits):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     with pytest.raises(RuntimeError, match="partial_lse|split buffers"):
         msa2_stage3_attention_fp8(q, cache, *args, **kwargs, partial_lse=torch.empty((rows, 1, 128), device=gfx938))
-    with pytest.raises(RuntimeError, match="num_splits"):
-        msa2_stage3_attention_fp8(q, cache, *args, **kwargs, num_splits=3)
+    for invalid in (3, 32):
+        with pytest.raises(RuntimeError, match="num_splits"):
+            msa2_stage3_attention_fp8(q, cache, *args, **kwargs, num_splits=invalid)
 
 
 @pytest.mark.parametrize(("splits", "grid_num", "grid_den"), [
     (1, 1, 2), (2, 1, 2), (4, 1, 2), (8, 1, 2),
-    (2, 1, 1), (4, 1, 1), (8, 1, 1),
+    (2, 1, 1), (4, 1, 1), (8, 1, 1), (16, 1, 1),
     (2, 4, 3), (4, 4, 3), (8, 4, 3),
 ])
 def test_decode_head_tile_boundary(gfx938, splits, grid_num, grid_den):
@@ -91,7 +102,7 @@ def test_decode_head_tile_boundary(gfx938, splits, grid_num, grid_den):
     seq = [len(kv) - i % 16 for i in range(rows)]
     ids = torch.full((rows, 128), -1, dtype=torch.int32)
     counts = torch.full((rows,), 128, dtype=torch.int32)
-    checked = min(5, limit)  # Only four rows fit at 8 splits on 72 CUs.
+    checked = min(5, limit)  # Small grids can have fewer than five rows.
     sample = slice(limit - checked, limit)
     counts[sample] = torch.tensor([128, 127, 65, 9, 0][:checked])
     for i, length in enumerate(seq):
@@ -135,8 +146,8 @@ def test_decode_head_tile_boundary(gfx938, splits, grid_num, grid_den):
         torch.testing.assert_close(small[3][sample].cpu(), expected[1], rtol=2e-6, atol=2e-4)
 
 
-@pytest.mark.parametrize("splits", [0, 4])
-def test_decode_graph_replay(gfx938, splits):
+@pytest.mark.parametrize(("splits", "effective"), [(0, 4), (4, 4), (0, 16), (16, 16)])
+def test_decode_graph_replay(gfx938, splits, effective):
     from msa import msa2_stage3_attention_fp8
 
     q = torch.zeros((1, 128, 256), device=gfx938).to(FP8)
@@ -149,12 +160,13 @@ def test_decode_graph_replay(gfx938, splits):
     count = device_int([1], gfx938)
     cu = offsets([1], gfx938)
     seq = device_int([1], gfx938)
-    # Auto sees four pages of capacity even as the live length changes on the device.
-    pages = device_int([[1, -1, -1, -1]] if splits == 0 else [[1]], gfx938)
+    # Auto uses page capacity even as the live length changes on the device.
+    width = effective if splits == 0 else 1
+    pages = device_int([[1] + [-1] * (width - 1)], gfx938)
     output = torch.empty((1, 128, 192), dtype=BF16, device=gfx938)
     lse = torch.empty((1, 128), device=gfx938)
-    partial_o = torch.empty((1, 4, 128, 192), device=gfx938)
-    partial_lse = torch.empty((1, 4, 128), device=gfx938)
+    partial_o = torch.empty((1, effective, 128, 192), device=gfx938)
+    partial_lse = torch.empty((1, effective, 128), device=gfx938)
 
     def launch():
         return msa2_stage3_attention_fp8(
@@ -176,6 +188,10 @@ def test_decode_graph_replay(gfx938, splits):
         expected_v = values[1, 0, 64:].to(FP8).float()
         torch.testing.assert_close(output.cpu(), (expected_v * 0.5).to(BF16).expand_as(output))
         assert torch.count_nonzero(lse.cpu()) == 0
+        # A single live N128 tile belongs to the last split.
+        assert torch.count_nonzero(partial_o[:, :-1]).item() == 0
+        assert torch.isneginf(partial_lse[:, :-1]).all().item()
+        assert torch.count_nonzero(partial_lse[:, -1]).item() == 0
 
         seq.fill_(2)
         graph.replay()
@@ -193,9 +209,11 @@ def test_decode_graph_replay(gfx938, splits):
         count.zero_()
         graph.replay()
         assert torch.count_nonzero(output).item() == 0 and torch.isneginf(lse).all().item()
+        assert torch.count_nonzero(partial_o).item() == 0 and torch.isneginf(partial_lse).all().item()
 
 
-def test_decode_graph_ragged_full_topk(gfx938):
+@pytest.mark.parametrize("splits", [8, 16])
+def test_decode_graph_ragged_full_topk(gfx938, splits):
     from msa import msa2_stage3_attention_fp8
 
     # R == B throughout replay, even when one request owns both queries.
@@ -209,13 +227,13 @@ def test_decode_graph_ragged_full_topk(gfx938):
     seq = device_int([2048, 2048], gfx938)
     scales = (1.0, 1.0, 0.5, 128.0, 1 / 16)
     qs, ks, vs, ps = scale_tensors(scales[:4], gfx938)
-    args = (q.to(gfx938), cache, ids.to(gfx938), counts, cu, seq, qs, ks, vs)
-    partial_o = torch.empty((2, 8, 128, 192), device=gfx938)
-    partial_lse = torch.empty((2, 8, 128), device=gfx938)
+    args = (q.to(gfx938), cache.contiguous(), ids.to(gfx938), counts, cu, seq, qs, ks, vs)
+    partial_o = torch.empty((2, splits, 128, 192), device=gfx938)
+    partial_lse = torch.empty((2, splits, 128), device=gfx938)
 
     def launch():
         return msa2_stage3_attention_fp8(
-            *args, p_scale=ps, page_table=pages, return_lse=True, num_splits=8,
+            *args, p_scale=ps, page_table=pages, return_lse=True, num_splits=splits,
             partial_o=partial_o, partial_lse=partial_lse,
         )
 
@@ -238,19 +256,23 @@ def test_decode_graph_ragged_full_topk(gfx938):
             seq.copy_(device_int(seq_lens, gfx938))
             counts.copy_(device_int(valid, gfx938))
             graph.replay()
-            expected = reference_attention(q.float(), kv, ids, valid, lengths, seq_lens, scales, 8)
+            expected = reference_attention(q.float(), kv, ids, valid, lengths, seq_lens, scales, splits)
             check_result(actual, *expected)
             torch.testing.assert_close(partial_o.cpu(), expected[0], rtol=0.02, atol=0.012)
             torch.testing.assert_close(partial_lse.cpu(), expected[1], rtol=2e-6, atol=2e-4)
 
 
-@pytest.mark.parametrize("splits", [1, 2, 4, 8])
-def test_combine_fp8_partial_extremes(gfx938, splits):
+# S2 switches to four heads per wave at 16 rows. Exercise both sides
+# with an unaligned partial input and BF16 destination.
+@pytest.mark.parametrize(("splits", "rows"), [
+    (1, 3), (2, 3), (2, 15), (2, 16), (4, 3), (8, 3), (16, 3),
+])
+def test_combine_fp8_partial_extremes(gfx938, splits, rows):
     from msa import msa2_stage3_combine_fp8
 
     gen = torch.Generator().manual_seed(813)
-    o = torch.randn((3, splits, 128, 192), generator=gen)
-    lse = torch.randn((3, splits, 128), generator=gen)
+    o = torch.randn((rows, splits, 128, 192), generator=gen)
+    lse = torch.randn((rows, splits, 128), generator=gen)
     lse[0] += 10000.0
     lse[1, 1:] = -torch.inf
     lse[1, 0, ::2] = -torch.inf
@@ -259,8 +281,8 @@ def test_combine_fp8_partial_extremes(gfx938, splits):
     lse[2, 0, 1::3] = torch.inf
     o[~torch.isfinite(lse)] = torch.nan
     partial = torch.empty(o.numel() + 1, device=gfx938)[1:].view_as(o).copy_(o)
-    output = torch.empty((3, 128, 192), device=gfx938, dtype=BF16)
-    out_lse = torch.empty((3, 128), device=gfx938)
+    output = torch.empty(rows * 128 * 192 + 1, device=gfx938, dtype=BF16)[1:].view(rows, 128, 192)
+    out_lse = torch.empty((rows, 128), device=gfx938)
     if splits > 1:
         # A finite but tiny log-weight also rounds to zero in FP32.
         lse[0, -1] = -10000.0
@@ -272,7 +294,7 @@ def test_combine_fp8_partial_extremes(gfx938, splits):
     check_result(actual, o, lse)
 
 
-@pytest.mark.parametrize("splits", [0, 4])
+@pytest.mark.parametrize("splits", [0, 4, 16])
 def test_decode_stage1_stage2_stage3_chain(gfx938, splits):
     check_stage1_stage2_stage3_chain(gfx938, prefill=False, splits=splits)
 

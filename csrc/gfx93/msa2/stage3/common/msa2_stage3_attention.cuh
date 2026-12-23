@@ -158,7 +158,7 @@ __device__ __forceinline__ int pack4(Accum values, float scale) {
     return __builtin_hcu_cvt_pk_fp8_f32(hi[0], hi[1], word, true);
 }
 
-// A single split needs two block slots per lane. With 2/4/8 splits,
+// A single split needs two block slots per lane. With multiple splits,
 // the local tiles fit in one slot per lane and the two halves alias.
 struct BlockMap {
     Block lo, hi;
@@ -344,12 +344,22 @@ __device__ __forceinline__ const uint64_t* aligned_mls_ptr(const uint64_t* src) 
 }
 
 // Each wave loads two adjacent N16 blocks in the full layout.
-template<bool Prefetch>
+template<bool Prefetch, bool Packed = false>
 __device__ __forceinline__ void load_kv_tile(
     const uint64_t* kv, Panel* tile, const BlockMap& blocks, int first, bool full,
     int wave, int lane, bool reuse = false) {
     const int a = 2 * wave;
     const int b = a + 1;
+    if constexpr (Packed) {
+        const auto* lhs = aligned_mls_ptr(kv + blocks.base<true>(first, a));
+        const auto* rhs = aligned_mls_ptr(kv + blocks.base<true>(first, b));
+        // Finish both address broadcasts before synchronizing LDS reuse.
+        asm volatile("" :: "s"(lhs), "s"(rhs));
+        if (reuse) __syncthreads();
+        load_block(lhs, full ? kBlockTokens : blocks.count(first, a), tile, a, lane);
+        load_block(rhs, full ? kBlockTokens : blocks.count(first, b), tile, b, lane);
+        return;
+    }
     const Block lo = blocks.get(first, a, full);
     const Block hi = blocks.get(first, b, full);
     // Address broadcasts can overlap outstanding V reads. The first
@@ -639,12 +649,14 @@ __device__ __forceinline__ Accum head_scales(float scale, int first) {
     return factors;
 }
 
-template<bool Split, bool OverlapRescale>
+template<bool Split, bool OverlapRescale, bool Initial = false>
 __device__ __forceinline__ void softmax(
     float tile_max, float alpha, float p_scale,
     Accum (&scores)[kBlocksPerTile], Accum (&numerator)[kVFragments],
     float& maximum, float& denominator, Fragment (&prob)[kGroups]) {
-    const float next_max = fmaxf(maximum, tile_max);
+    // The first live tile has no previous state to rescale.
+    static_assert(!Initial || Split);
+    const float next_max = Initial ? tile_max : fmaxf(maximum, tile_max);
     const float rescale = exp2f((maximum - next_max) * alpha);
     // Keep the bias in a VGPR so AICC packs adjacent subtractions into
     // v_pk_add_f32. Scaling still follows the subtraction and precedes exp2.
@@ -673,7 +685,9 @@ __device__ __forceinline__ void softmax(
     }
     local_sum += neighbor;
     const float peer_sum = swap_half<Split>(local_sum);
-    if constexpr (Split) {
+    if constexpr (Initial) {
+        denominator = local_sum + peer_sum;
+    } else if constexpr (Split) {
         denominator = denominator * rescale + (local_sum + peer_sum);
     } else {
         // Match the original single-split ISA. Fast-math can otherwise
@@ -681,13 +695,13 @@ __device__ __forceinline__ void softmax(
         denominator = __builtin_fmaf(denominator, rescale, peer_sum) + local_sum;
     }
     maximum = next_max;
-    if constexpr (Split) {
+    if constexpr (Split && !Initial) {
         // V^T * P^T produces four heads per lane, one per FP32 accumulator.
         const int head = (threadIdx.x % kWave) / kMmacM * 4;
         const Accum factors = head_scales(rescale, head);
         #pragma unroll
         for (int panel = 0; panel < kVFragments; ++panel) numerator[panel] *= factors;
-    } else {
+    } else if constexpr (!Initial) {
         #pragma unroll
         for (int panel = early; panel < kVFragments; ++panel) numerator[panel] *= rescale;
     }

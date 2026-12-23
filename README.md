@@ -170,7 +170,7 @@ python3 tests/msa2_test/938/benchmark_msa2_stage3_fp8.py \
 | --- | --- |
 | Stage1 | 分别测压缩、打分及两者串联。`--suite framework` 覆盖常见形状，`--suite sweep --dry-run` 可查看扫描列表。 |
 | Stage2 | 默认用 Stage1 生成的分数测 Exact Top128。`--include-score` 另外测打分和 Top128 串联，不含压缩。 |
-| Stage3 | `--indices stage2` 在计时前运行 Stage1 和 Stage2。计时只包含 Attention 和需要时的 Combine。Prefill 固定单片，Decode 可用 `--splits 0 1 2 4 8` 对比自动和手动分片。 |
+| Stage3 | `--indices stage2` 在计时前运行 Stage1 和 Stage2。计时只包含 Attention 和需要时的 Combine。Prefill 固定单片，Decode 可用 `--splits 0 1 2 4 8 16` 对比自动和手动分片。 |
 
 三个 MSA2 性能脚本均支持 `--help` 和 `--csv 文件路径`。Stage1、Stage2 默认用 D128。Stage3 脚本默认用合成索引，使用真实选块时默认 D512，示例显式指定 D128。
 
@@ -212,7 +212,7 @@ print(out.shape, out.dtype)  # [32, 64, 128], torch.bfloat16
 
 1. `msa2_stage1_compress_fp8` 将 BF16 索引 K 每 16 个 token 池化成 4 个中心，量化并写入分页 FP8 缓存，返回下次追加使用的尾块。`msa2_stage1_block_max_fp8` 用 16 个索引 Q 头生成 FP32 `score` 和 int32 `visible_blocks`。Decode 和 Verify 传 `is_prefill=False`。
 2. `msa2_stage2_topk_select` 直接消费这两项输出。默认强制保留首块和最近 9 个可见块，其余按分数从高到低选取，同分优先较小的块 ID。返回升序逻辑块 ID `[R, 128]` 和有效长度 `[R]`，不足处填 `-1`，`R` 为各请求的 Q 行数之和。
-3. `msa2_stage3_attention_fp8` 直接读取逻辑块 ID 和长度。V 使用共享 KV 的后 192 维。默认 `num_splits=0` 自动选择分片，指定 `1/2/4/8` 可手动覆盖。返回 BF16 输出 `[R, 128, 192]` 和可选 FP32 LSE `[R, 128]`。仅在需要物理 token 索引时调用 `msa2_expand_block_indexes`。
+3. `msa2_stage3_attention_fp8` 直接读取逻辑块 ID 和长度。V 使用共享 KV 的后 192 维。默认 `num_splits=0` 自动选择分片，指定 `1/2/4/8/16` 可手动覆盖。返回 BF16 输出 `[R, 128, 192]` 和可选 FP32 LSE `[R, 128]`。仅在需要物理 token 索引时调用 `msa2_expand_block_indexes`。
 
 <details>
 <summary>运行 MSA2 的 Q8KV8 Prefill 示例</summary>
@@ -263,8 +263,9 @@ print(out.shape, out.dtype)  # [32, 128, 192], torch.bfloat16
 - 压缩时传入旋转位置编码后的 BF16 `index_k [total_new, 128]` 和池化权重 `compress_query [128]`。每 4 个 token 做一次 Softmax 池化。缓存原地更新，`raw_tail [B, 16, 128]` 每行只使用前 `past_lens % 16` 个 token。试探追加若只接受部分 token，需用原始尾块和已接受的 K 重新执行追加。
 - 打分时传入 FP8 E4M3FN `q [R, 16, 128]`。`score` 的列数是 `ceil(max_kv_len / 16)` 向上对齐到 32，默认按页表容量计算。不可见块和强制保留块的分数均为 `-inf`。自定义 `init_blocks` 和 `local_blocks` 时，Stage1 与 Stage2 必须使用相同的值。
 - Stage3 传入分页 KV `[P, 128, 256]` 和 `page_table`，或连续 KV `[Tkv, 1, 256]` 和 `kv_indptr`。两种寻址方式选其一。`q_scale`、`k_scale`、`v_scale` 各为单元素 FP32 张量。
-- 自动分片按主 KV 容量和 Q 行数选择。平均每请求超过 16 行 Q 时使用单片。容量至少 2048 个 token 且平均每请求不超过 16 行时，总行数 `R` 为 1～11、12～44、45～56、57 及以上依次使用 8、4、2、1 片。较短的 KV 会限制分片数。
-- 预分配时用 `msa2_stage3_num_splits(R, B, kv_tokens)` 查询实际分片数 `S`。分页时传 `page_table.size(1) * 128` 作为容量，连续布局且 `B > 0` 时传 `kv.size(0) // B`。`S > 1` 时可提供 FP32 `partial_o [R, S, 128, 192]` 和 `partial_lse [R, S, 128]`。独立合并入口是 `msa2_stage3_combine_fp8`。
+- 自动分片按主 KV 容量和总查询行数 `R` 选择。平均每请求超过 16 行 Q 时使用单片。短 Q 且 `R=1` 或 `R=2` 时，KV 容量超过 1024 个 token 会自动使用 16 片。例如 B1/Q1、B2/Q1 和 B1/Q2 都能触发。KV 容量按主缓存布局估算，实际有效长度仍由设备端读取。
+- 对满 Top128 的短 Q，`R=3～7` 用 8 片，`R=8～31` 用 4 片（`R=18` 用 2 片），`R=32～36` 用 2 片，`R≥37` 用单片。不同档位的 P8 量化舍入可能不同。
+- 预分配时用 `msa2_stage3_num_splits(R, B, kv_tokens)` 查询实际分片数 `S`。分页时传 `page_table.size(1) * 128` 作为容量，连续布局且 `B > 0` 时传 `kv.size(0) // B`。`S > 1` 时可提供 FP32 `partial_o [R, S, 128, 192]` 和 `partial_lse [R, S, 128]`。从 8 片切到 16 片时，每行工作区从 772 KiB 增至 1544 KiB，需按新 `S` 分配并重新捕获 Graph。独立合并入口是 `msa2_stage3_combine_fp8`。
 - 需要采集 Stage1 指令时，可在已配置 xprof 的环境中运行 `bash run_stage1_perf_xprof.sh prefill 1 2048 16384 128`。末尾参数为量化粒度，默认结果目录为 `out/stage1/`。
 
 </details>
