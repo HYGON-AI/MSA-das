@@ -4,9 +4,10 @@
 # shellcheck source=/dev/null
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-if [[ ! -f "${CI_PROJECT_DIR}/ci_test/run_performance.py" ]]; then
-  echo "::notice::ci_test/run_performance.py not found; skipping performance suite."
-  exit 0
+runner="${CI_PROJECT_DIR}/ci_test/run_performance.py"
+if [[ ! -f "${runner}" ]]; then
+  echo "ERROR: Missing CI performance entrypoint: ${runner}" >&2
+  exit 1
 fi
 
 shopt -s nullglob
@@ -38,18 +39,9 @@ PY
 perf_dir="${WHEEL_OUTPUT}/perf"
 mkdir -p "${perf_dir}"
 
-status=0
+# Dynamically discover and execute all suites registered in ci_test/run_performance.py.
+echo "=== Planned ci_test performance suites ==="
+"$PYTHON" "${runner}" --list | tee "${perf_dir}/performance_plan.txt"
 
-echo "=== Running ci_test MSA performance suite ==="
-if ! "$PYTHON" "${CI_PROJECT_DIR}/ci_test/run_performance.py" \
-  --suite msa --output-dir "${perf_dir}"; then
-  status=1
-fi
-
-echo "=== Running ci_test MSA2 performance suite ==="
-if ! "$PYTHON" "${CI_PROJECT_DIR}/ci_test/run_performance.py" \
-  --suite msa2 --output-dir "${perf_dir}"; then
-  status=1
-fi
-
-exit "${status}"
+echo "=== Running ci_test performance suites ==="
+"$PYTHON" "${runner}" --output-dir "${perf_dir}" 2>&1 | tee "${perf_dir}/performance.log"

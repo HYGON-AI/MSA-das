@@ -175,13 +175,53 @@ jobs:
           print(f'Allocated HCUs: {count}; logical index=0; model={props.name}; arch={arch}')
           PY
       - name: Run correctness tests on the allocated HCU
+        id: run_correctness
         run: bash .github/scripts/test-correctness.sh
       - name: Publish correctness summary
         if: ${{ always() }}
+        env:
+          CORR_TITLE: Correctness / DTK ${{ inputs.dtk_version }} / py${{ inputs.py_version }} / torch ${{ inputs.torch_version }}
+          LOG_DIR: output/dtk${{ inputs.dtk_ver }}/py${{ inputs.py_version }}/torch${{ inputs.torch_version }}/logs
+          CORR_OUTCOME: ${{ steps.run_correctness.outcome }}
         run: |
-          "$PYTHON" .github/scripts/summarize-junit.py \
-            --title "Correctness / DTK ${{ inputs.dtk_version }} / py${{ inputs.py_version }} / torch ${{ inputs.torch_version }}" \
-            --report-dir output
+          "$PYTHON" - <<'PY'
+          from collections import Counter
+          import os
+          from pathlib import Path
+
+          log_dir = Path(os.environ["LOG_DIR"])
+          plan_file = log_dir / "accuracy_plan.txt"
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          lines = [
+              f"### Accuracy Summary: {os.environ['CORR_TITLE']}",
+              "",
+              f"- Outcome: `{os.environ['CORR_OUTCOME']}`",
+          ]
+          if plan_file.is_file():
+              counts: Counter[str] = Counter()
+              for raw in plan_file.read_text(encoding="utf-8").splitlines():
+                  parts = raw.strip().split(None, 1)
+                  if parts:
+                      counts[parts[0]] += 1
+              lines.extend(["", "| Suite | Scripts |", "| --- | ---: |"])
+              for suite, count in counts.items():
+                  lines.append(f"| `{suite}` | {count} |")
+              lines.append(f"| **Total** | **{sum(counts.values())}** |")
+          else:
+              lines.append("- _No accuracy plan recorded._")
+          lines.append("")
+          text = "\n".join(lines) + "\n"
+          if summary_file:
+              with Path(summary_file).open("a", encoding="utf-8") as fh:
+                  fh.write(text)
+          else:
+              print(text)
+          PY
+          if [[ -d output ]] && find output -name '*.xml' -print -quit | grep -q .; then
+            "$PYTHON" .github/scripts/summarize-junit.py \
+              --title "Correctness / DTK ${{ inputs.dtk_version }} / py${{ inputs.py_version }} / torch ${{ inputs.torch_version }}" \
+              --report-dir output
+          fi
       - name: Upload correctness reports
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

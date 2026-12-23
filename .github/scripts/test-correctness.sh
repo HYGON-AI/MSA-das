@@ -4,6 +4,12 @@
 # shellcheck source=/dev/null
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
+runner="${CI_PROJECT_DIR}/ci_test/run_accuracy.py"
+if [[ ! -f "${runner}" ]]; then
+  echo "ERROR: Missing CI accuracy entrypoint: ${runner}" >&2
+  exit 1
+fi
+
 shopt -s nullglob
 wheels=("${WHEEL_OUTPUT}"/*.whl)
 if [[ "${#wheels[@]}" -ne 1 ]]; then
@@ -30,37 +36,12 @@ if repo_root in pkg_path.parents:
     raise SystemExit(f"Imported unbuilt source package {pkg_path} instead of installed wheel")
 PY
 
-status=0
+log_dir="${WHEEL_OUTPUT}/logs"
+mkdir -p "${log_dir}"
 
-if [[ -f "${CI_PROJECT_DIR}/ci_test/run_accuracy.py" ]]; then
-  echo "=== Running ci_test MSA accuracy suite ==="
-  if ! "$PYTHON" "${CI_PROJECT_DIR}/ci_test/run_accuracy.py" --suite msa; then
-    status=1
-  fi
+# Dynamically discover and execute all suites registered in ci_test/run_accuracy.py.
+echo "=== Planned ci_test accuracy suites ==="
+"$PYTHON" "${runner}" --list | tee "${log_dir}/accuracy_plan.txt"
 
-  echo "=== Running ci_test MSA2 accuracy suite ==="
-  if ! "$PYTHON" "${CI_PROJECT_DIR}/ci_test/run_accuracy.py" --suite msa2; then
-    status=1
-  fi
-else
-  log_dir="${WHEEL_OUTPUT}/logs"
-  mkdir -p "${log_dir}"
-
-  echo "=== Running MSA128 CI suite ==="
-  if ! MSA128_CORRECTNESS_ONLY=1 "$PYTHON" "${CI_PROJECT_DIR}/tests/msa_test/run_msa_ci.py" \
-    --junit "${log_dir}/msa_ci.xml"; then
-    status=1
-  fi
-  if [[ -f "${log_dir}/msa_ci.xml" ]]; then
-    mv -- "${log_dir}/msa_ci.xml" "${WHEEL_OUTPUT}/msa_ci.xml"
-  fi
-
-  echo "=== Running MSA2 gfx938 correctness suite ==="
-  if ! PYTHONPATH="${CI_PROJECT_DIR}/tests/msa2_test/938${PYTHONPATH:+:${PYTHONPATH}}" \
-    "$PYTHON" -m pytest -v --tb=short "${CI_PROJECT_DIR}/tests/msa2_test/938" \
-    --junitxml="${WHEEL_OUTPUT}/msa2_938.xml"; then
-    status=1
-  fi
-fi
-
-exit "${status}"
+echo "=== Running ci_test accuracy suites ==="
+"$PYTHON" "${runner}" 2>&1 | tee "${log_dir}/accuracy.log"
