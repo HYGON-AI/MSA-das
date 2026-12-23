@@ -9,6 +9,25 @@ namespace flash {
 #include "gfx93/msa/stage3/msa128_fp8_h4bt_n32.h"
 #include "gfx93/msa/stage3/msa128_fp8_h4bt_n32_v2.h"
 
+template<bool NeedIndexGuard, int GroupsPerTile, typename Params>
+__device__ __forceinline__ int msa128_decode_groups(
+        const Params& params, const int* ids, int batch, int query,
+        int first, int last, Msa128Fp8GroupMeta& meta) {
+    if constexpr (msa128_page_input<Params>) {
+        msa128_page_group(params, ids, batch, query, first, last, meta.idx0, meta.n_valid);
+        meta.group_base = first;
+        meta.full_mask = __ballot(meta.n_valid == 32);
+        // Only drop the empty suffix. PV still prefetches the next K tile
+        // across empty groups inside this partition.
+        const unsigned long long live = __ballot(meta.n_valid != 0);
+        const int groups = live ? 64 - __clzll(live) : 0;
+        return first + (groups + GroupsPerTile - 1) / GroupsPerTile * GroupsPerTile;
+    } else {
+        msa128_fp8_build_group_meta<NeedIndexGuard>(ids, params.seqlen_k, first, last - first, meta);
+        return last;
+    }
+}
+
 // FP8 64:4 prefill. Copied from msa_prefill_nopage_64_h4bt_n32_ss.
 // Q/K/V are e4m3 bytes; O is Kernel_traits::Element (bf16). 64:1 is not this kernel.
 template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_prefix, bool Is_causal, bool Is_even_MN, bool Is_even_K, bool Return_softmax, bool Is_MTP, int Layout, bool NeedIndexGuard, typename Params>
@@ -223,8 +242,12 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
                                   + static_cast<uint64_t>(kv_head * params.v_head_stride));
         st.k_stride = params.k_row_stride;
         st.v_stride = params.v_row_stride;
-        msa128_fp8_v2_build_group_meta<NeedIndexGuard>(
-            index_ptr, params.seqlen_k, st.meta_idx0, st.meta_nvalid);
+        if constexpr (msa128_page_input<Params>) {
+            msa128_page_group(params, index_ptr, bidb, token_of_warp, 0, 64, st.meta_idx0, st.meta_nvalid);
+        } else {
+            msa128_fp8_v2_build_group_meta<NeedIndexGuard>(
+                index_ptr, params.seqlen_k, st.meta_idx0, st.meta_nvalid);
+        }
 
         float q_scale = params.scales_q_ptr ? params.scales_q_ptr[0] : 1.f;
         float k_scale = params.scales_k_ptr ? params.scales_k_ptr[0] : 1.f;
@@ -379,7 +402,7 @@ __global__ void __launch_bounds__(256, 1) msa_decode_nopage_64_h4_fp8(const Para
             + kv_head * params.sparse_indices_head_stride;
 
         const int q_head0 = kv_head * params.ngroups;
-        int row_offset_q = bidb * int64_t(params.q_batch_stride)
+        int64_t row_offset_q = bidb * int64_t(params.q_batch_stride)
                          + query_idx * int64_t(params.q_token_stride)
                          + q_head0 * int64_t(params.q_head_stride);
         int row_offset_o = bidb * int64_t(params.o_batch_stride) + query_idx * int64_t(params.o_row_stride);
@@ -429,12 +452,11 @@ __global__ void __launch_bounds__(256, 1) msa_decode_nopage_64_h4_fp8(const Para
         // the +16KB smem carve-out are all gone.
         constexpr int N_GROUPS = kBlockN / 32;
         const int group_base = 0;
-        const int group_end = n_block_max * N_GROUPS;
         Msa128Fp8GroupMeta meta;
-        msa128_fp8_build_group_meta<NeedIndexGuard>(
-            index_ptr, params.seqlen_k, group_base, group_end - group_base, meta);
+        const int group_end = msa128_decode_groups<NeedIndexGuard, N_GROUPS>(
+            params, index_ptr, bidb, query_idx, group_base, n_block_max * N_GROUPS, meta);
 
-        for (int n_block_loop = 0; n_block_loop < n_block_max; ++n_block_loop) {
+        for (int n_block_loop = 0; n_block_loop < group_end / N_GROUPS; ++n_block_loop) {
             BOOL_SWITCH(meta.tile_full<N_GROUPS>(n_block_loop), FullBlock, [&] {
                 vec4_Accum<ElementAccum> s_reg[(WARP_M / 16) * (kBlockN / 32)][2];
                 qk_gemm_msa128_h4bt_n32_fp8_meta<kHeadDim, kBlockN, WARP_M, ElementAccum, FullBlock>(
@@ -553,7 +575,7 @@ __global__ void __launch_bounds__(256, 1) msa_decode_nopage_64_h4_splitkv_fp8(co
             + kv_head * params.sparse_indices_head_stride;
 
         const int q_head0 = kv_head * params.ngroups;
-        int row_offset_q = bidb * int64_t(params.q_batch_stride)
+        int64_t row_offset_q = bidb * int64_t(params.q_batch_stride)
                          + query_idx * int64_t(params.q_token_stride)
                          + q_head0 * int64_t(params.q_head_stride);
         int row_offset_k = kv_head * params.k_head_stride;
@@ -600,12 +622,11 @@ __global__ void __launch_bounds__(256, 1) msa_decode_nopage_64_h4_splitkv_fp8(co
         // n_block_total: (n_block_total) * N_GROUPS == real_topk / 32 == 64.
         constexpr int N_GROUPS = kBlockN / 32;
         const int group_base = n_block_min * N_GROUPS;
-        const int group_end = n_block_max * N_GROUPS;
         Msa128Fp8GroupMeta meta;
-        msa128_fp8_build_group_meta<NeedIndexGuard>(
-            index_ptr, params.seqlen_k, group_base, group_end - group_base, meta);
+        const int group_end = msa128_decode_groups<NeedIndexGuard, N_GROUPS>(
+            params, index_ptr, bidb, query_idx, group_base, n_block_max * N_GROUPS, meta);
 
-        for (int n_block_loop = n_block_min; n_block_loop < n_block_max; ++n_block_loop) {
+        for (int n_block_loop = n_block_min; n_block_loop < group_end / N_GROUPS; ++n_block_loop) {
             BOOL_SWITCH(meta.tile_full<N_GROUPS>(n_block_loop), FullBlock, [&] {
                 vec4_Accum<ElementAccum> s_reg[(WARP_M / 16) * (kBlockN / 32)][2];
                 qk_gemm_msa128_h4bt_n32_fp8_meta<kHeadDim, kBlockN, WARP_M, ElementAccum, FullBlock>(

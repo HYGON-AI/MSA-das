@@ -166,6 +166,18 @@ def _safe_sort_sparse_indices_inplace(indices: torch.Tensor, s_kv: int) -> torch
     return indices
 
 
+def _stage3_kv_layout(kv, block_size, decode, paged):
+    if paged and kv.ndim == 4:
+        # Preserve page strides. Materializing the transposed cache can cost
+        # more than attention itself on a long context.
+        if kv.shape[1] == 128:
+            return kv
+        if kv.shape[2] == 128:
+            return kv.transpose(1, 2)
+        raise ValueError("MSA Top16 attention requires 128-token KV pages")
+    return msa128_kv_to_kernel_layout(kv, page_size=block_size, decode=decode)
+
+
 def flash_mla_with_kvcache(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -188,37 +200,49 @@ def flash_mla_with_kvcache(
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
     p_scale: Optional[torch.Tensor] = None,
-    # MSA-only. Removed from Stage3; kept so an MSA-era caller gets a clear error.
     kv_block_indexes: Optional[torch.Tensor] = None,
     block_size: int = _MSA_BLOCK_SIZE,
     qo_offset=None,
+    *,
+    k_end: Optional[torch.Tensor] = None,
+    kv_page_indptr: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Run MSA Stage3 decode on token indices returned by Expand.
+    """Run MSA Stage3 decode on Top16 pages or expanded Top2048 tokens.
 
     Return BF16 output [b, s_q, h_q, 128] and FP32 LSE [b, h_q, s_q].
-    block_table and cache_seqlens are accepted for call-site compatibility.
+    For pages pass exclusive int32 k_end[B*Q] and the request block_table[B,P]
+    (or flat block_table plus kv_page_indptr). With no table, IDs are physical.
+    Token indices already include the mapping. cache_seqlens is unused.
     """
     if kv_block_indexes is not None:
         raise ValueError(
             "flash_mla_with_kvcache: kv_block_indexes is not a Stage3 input. "
-            "Call msa128_expand_block_indexes(...) and pass indices=."
+            "Pass indices=pages and k_end=... for direct page attention."
         )
     if qo_offset is not None:
         raise ValueError(
-            "flash_mla_with_kvcache: qo_offset belongs to msa128_expand_block_indexes, "
-            "not Stage3"
+            "flash_mla_with_kvcache: pass k_end for pages or apply qo_offset in Expand"
         )
     if q.ndim != 4 or q.shape[-1] != 128 or head_dim_v != 128:
         raise ValueError("MSA decode requires q=[b,s_q,h_q,128] and head_dim_v=128")
-    if indices is None or causal:
-        raise ValueError("MSA decode requires expanded token indices; apply causal masking in Expand")
+    if indices is None or indices.ndim not in (3, 4) or causal:
+        raise ValueError("MSA decode requires indices and causal=False; pass k_end for pages")
     if any(x is not None for x in (extra_k_cache, extra_indices_in_kvcache, extra_topk_length)):
         raise ValueError("MSA decode takes one KV cache")
     if not isinstance(tile_scheduler_metadata, FlashMLASchedMeta):
         raise TypeError("tile_scheduler_metadata must come from get_mla_metadata()")
-    k_cache = msa128_kv_to_kernel_layout(k_cache, page_size=block_size, decode=True)
+    page_args = {}
+    if indices.shape[-1] == 16:
+        if k_end is None or block_size != 128:
+            raise ValueError("MSA Top16 decode requires k_end and block_size=128")
+        if indices.ndim == 3 and indices.shape[0] == q.shape[0] * q.shape[1]:
+            indices = indices.view(*q.shape[:2], *indices.shape[1:])
+        page_args = dict(k_end=k_end, page_table=block_table, kv_page_indptr=kv_page_indptr)
+    elif k_end is not None or kv_page_indptr is not None:
+        raise ValueError("k_end and kv_page_indptr require Top16 page indices")
+    k_cache = _stage3_kv_layout(k_cache, block_size, decode=True, paged=bool(page_args))
     if v_cache is not None:
-        v_cache = msa128_kv_to_kernel_layout(v_cache, page_size=block_size, decode=True)
+        v_cache = _stage3_kv_layout(v_cache, block_size, decode=True, paged=bool(page_args))
     if not is_fp8_kvcache and k_cache.dtype != torch.bfloat16:
         raise ValueError("BF16 decode requires a bfloat16 K cache")
     if softmax_scale is None:
@@ -234,10 +258,13 @@ def flash_mla_with_kvcache(
     splits = num_splits if num_splits is not None else sched_meta.num_splits
     if is_fp8_kvcache and splits is not None and splits.numel() != 1:
         raise ValueError("MSA128 FP8 decode requires a scalar num_splits")
+    if (page_args and is_fp8_kvcache and splits is not None and splits.is_cuda
+            and torch.cuda.is_current_stream_capturing()):
+        raise ValueError("Use automatic splits or a CPU split count during graph capture")
     out, lse, new_meta, new_splits = msa_cuda.sparse_decode_fwd(
         q, k_cache, indices, topk_length, attn_sink, sched_meta.tile_scheduler_metadata,
         splits, None, None, None, head_dim_v, softmax_scale, v_cache,
-        q_scale, k_scale, v_scale, p_scale,
+        q_scale, k_scale, v_scale, p_scale, **page_args,
     )
     sched_meta.config = config
     sched_meta.have_initialized = True
@@ -260,9 +287,6 @@ def flash_mla_sparse_fwd(
     k_scale: Optional[torch.Tensor] = None,
     v_scale: Optional[torch.Tensor] = None,
     p_scale: Optional[torch.Tensor] = None,
-    # MSA-only. These belong to msa128_expand_block_indexes, not to Stage3; they
-    # are accepted so a framework call written against the MSA API gets a clear
-    # error instead of a TypeError.
     kv_block_indexes: Optional[torch.Tensor] = None,
     block_size: int = _MSA_BLOCK_SIZE,
     causal: bool = False,
@@ -272,13 +296,33 @@ def flash_mla_sparse_fwd(
     kv_indices: Optional[torch.Tensor] = None,
     cu_seqlens_q: Optional[torch.Tensor] = None,
     cu_seqlens_k: Optional[torch.Tensor] = None,
+    k_end: Optional[torch.Tensor] = None,
+    kv_page_indptr: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run Stage3 prefill and return BF16 output, FP32 maximum logits and FP32 LSE."""
+    """Return BF16 output, FP32 maximum logits and FP32 LSE.
+
+    Top16 pages take exclusive k_end[total_q] and optional page_table[B,P]
+    or flat kv_indices with kv_page_indptr. Pass cu_seqlens_q for packed Q.
+    Top2048 token indices already include masking and remapping.
+    """
     if kv_block_indexes is not None:
         raise ValueError(
             "flash_mla_sparse_fwd: kv_block_indexes is not a Stage3 input. "
-            "Call msa128_expand_block_indexes(...) and pass indices=."
+            "Pass indices=pages and k_end=... for direct page attention."
         )
+    if indices is None or indices.ndim != 3:
+        raise ValueError("MSA prefill requires indices=[total_q,h_kv,16 or 2048]")
+    page_args = {}
+    if indices.shape[-1] == 16:
+        if k_end is None or block_size != 128:
+            raise ValueError("MSA Top16 prefill requires k_end and block_size=128")
+        if kv_indices is not None and page_table is not None:
+            raise ValueError("Provide only one of page_table and kv_indices")
+        page_args = dict(k_end=k_end, cu_seqlens_q=cu_seqlens_q,
+                         page_table=kv_indices if kv_indices is not None else page_table,
+                         kv_page_indptr=kv_page_indptr)
+    elif k_end is not None or kv_page_indptr is not None:
+        raise ValueError("k_end and kv_page_indptr require Top16 page indices")
     glue = []
     if causal:
         glue.append("causal")
@@ -286,11 +330,11 @@ def flash_mla_sparse_fwd(
         glue.append("qo_offset")
     if seqused_k is not None:
         glue.append("seqused_k")
-    if page_table is not None:
+    if not page_args and page_table is not None:
         glue.append("page_table")
-    if kv_indices is not None:
+    if not page_args and kv_indices is not None:
         glue.append("kv_indices")
-    if cu_seqlens_q is not None:
+    if not page_args and cu_seqlens_q is not None:
         glue.append("cu_seqlens_q")
     if cu_seqlens_k is not None:
         glue.append("cu_seqlens_k")
@@ -298,17 +342,17 @@ def flash_mla_sparse_fwd(
         raise ValueError(
             "flash_mla_sparse_fwd: "
             + ", ".join(glue)
-            + " belong to msa128_expand_block_indexes, not Stage3"
+            + " require explicit Expand. For pages pass the visible prefix as k_end."
         )
     if q.ndim != 3 or q.shape[-1] != 128 or d_v != 128:
         raise ValueError("MSA prefill requires q=[s_q,h_q,128] and d_v=128")
-    kv = msa128_kv_to_kernel_layout(kv, page_size=block_size, decode=False)
+    kv = _stage3_kv_layout(kv, block_size, decode=False, paged=bool(page_args))
     if v is not None:
-        v = msa128_kv_to_kernel_layout(v, page_size=block_size, decode=False)
-    if (topk_length is None and attn_sink is None and kv.shape[0] > indices.shape[-1]
+        v = _stage3_kv_layout(v, block_size, decode=False, paged=bool(page_args))
+    if (not page_args and topk_length is None and attn_sink is None and kv.shape[0] > indices.shape[-1]
             and any(_is_gfx_tensor(q, arch) for arch in ("gfx936", "gfx92a", "gfx928"))):
         indices = _safe_sort_sparse_indices_inplace(indices, kv.shape[0])
     return msa_cuda.sparse_prefill_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length, v,
-        q_scale, k_scale, v_scale, p_scale,
+        q_scale, k_scale, v_scale, p_scale, **page_args,
     )

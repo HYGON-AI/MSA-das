@@ -1,7 +1,7 @@
 #pragma once
 
 #include "common.h"
-#include "msa128.h"
+#include "msa128_pages.h"
 
 static std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, std::optional<at::Tensor>>
 sparse_attn_decode_interface(
@@ -21,7 +21,10 @@ sparse_attn_decode_interface(
     const std::optional<at::Tensor> &q_scale = std::nullopt,
     const std::optional<at::Tensor> &k_scale = std::nullopt,
     const std::optional<at::Tensor> &v_scale = std::nullopt,
-    const std::optional<at::Tensor> &p_scale = std::nullopt
+    const std::optional<at::Tensor> &p_scale = std::nullopt,
+    const std::optional<at::Tensor> &k_end = std::nullopt,
+    const std::optional<at::Tensor> &page_table = std::nullopt,
+    const std::optional<at::Tensor> &kv_page_indptr = std::nullopt
 ) {
     KU_CHECK_DEVICE(q);
     at::cuda::CUDAGuard device_guard{q.device()};
@@ -33,8 +36,10 @@ sparse_attn_decode_interface(
                 "MSA decode indices must be [b, s_q, topk] or [b, s_q, h_kv, topk]");
     TORCH_CHECK(!extra_kv && !extra_indices && !extra_topk_length, "MSA decode takes one KV cache");
     const auto h_kv = kv.size(2);
-    TORCH_CHECK(msa128::stage3::is_msa128_shape(q.size(3), d_v, q.size(2), h_kv, indices.size(-1)),
-                "MSA decode requires d_qk=d_v=128, h_q=64, h_kv=1 or 4, and topk=2048");
+    const bool paged = indices.size(-1) == 16;
+    const int64_t topk = paged ? 2048 : indices.size(-1);
+    TORCH_CHECK(msa128::stage3::is_msa128_shape(q.size(3), d_v, q.size(2), h_kv, topk),
+                "MSA decode requires d_qk=d_v=128, h_q=64, h_kv=1 or 4, and 16 pages or 2048 tokens");
     TORCH_CHECK(kv.size(3) == 128, "MSA decode requires a K head dimension of 128");
     TORCH_CHECK(indices.size(0) == q.size(0) && indices.size(1) == q.size(1),
                 "MSA decode indices must match the batch and query lengths");
@@ -57,12 +62,14 @@ sparse_attn_decode_interface(
     KU_CHECK_LAST_DIM_CONTIGUOUS(q);
     KU_CHECK_LAST_DIM_CONTIGUOUS(kv);
     KU_CHECK_LAST_DIM_CONTIGUOUS(values);
+    const auto pages = msa128::stage3::check_page_map(
+        arch, paged, q, kv, values, indices, k_end, page_table, kv_page_indptr, std::nullopt);
 
     // Give a shared token list a zero head stride when multiple heads use it.
     auto per_head = indices.dim() == 3 ? indices.unsqueeze(2) : indices;
     per_head = per_head.expand({q.size(0), q.size(1), h_kv, indices.size(-1)});
     msa128::stage3::DecodeArgs args{
         q, kv, per_head, topk_length, attn_sink, v,
-        q_scale, k_scale, v_scale, p_scale, d_v, sm_scale};
+        q_scale, k_scale, v_scale, p_scale, d_v, sm_scale, pages};
     return msa128::stage3::decode(args, tile_scheduler_metadata, num_splits);
 }

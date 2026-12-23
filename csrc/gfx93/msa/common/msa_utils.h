@@ -23,6 +23,19 @@ __device__ __forceinline__ int msa128_nonneg_index(int idx) {
     asm volatile("v_max_i32 %0, %1, %2" : "=v"(out) : "v"(idx), "v"(zero));
     return out;
 }
+
+// Avoid overflow of the 32-bit byte offset on large BF16 token caches.
+// With idxen the hardware multiplies the token ID by the descriptor stride.
+template<bool Indexed, typename Element>
+__device__ __forceinline__ void msa128_load_kv(
+        Element* lds, vec4_uint src, int off, int scalar, int lane, int token, int stride) {
+    if constexpr (Indexed) {
+        inline_buffer_load_dwordx4_idxen_lds(lds, src, off, token, scalar, lane);
+    } else {
+        const int dword = lane + token * stride * int(sizeof(Element)) / 4;
+        inline_buffer_load_dwordx4_lds(lds, src, off, scalar, dword);
+    }
+}
 }  // namespace flash
 
 // 64x16 transposed matrix load. MSA QK/PV tile 128 headdim as 2x64, which the

@@ -7,6 +7,7 @@
 // by a DSA or dense request, and `is_msa128_shape` keeps every non-MSA shape
 // out before any MSA-specific translation happens.
 
+#include <algorithm>
 #include <cstdlib>
 #include <limits>
 #include <cstring>
@@ -65,6 +66,28 @@ void check_fp8_indices_if_enabled(const at::Tensor& indices) {
     }
 }
 
+// Use the same four independent groups of 16 Q heads for both BF16
+// layouts. At 64:1 each wave reads the same KV and index list via zero
+// strides. This also avoids sharing the Decode index window across waves.
+void share_single_kv_head(Flash_fwd_mla_params_dsa& p) {
+    if (p.h_k != 1) return;
+    p.h_k = 4;
+    p.ngroups = 16;
+    p.h_h_k_ratio = 0;
+    p.k_head_stride = 0;
+    p.v_head_stride = 0;
+    p.sparse_indices_head_stride = 0;
+}
+
+// Small token arrays use 32-bit byte offsets. Large ones use the
+// descriptor stride and a separate token index. Page inputs are rebased.
+bool needs_indexed_kv(const Flash_fwd_mla_params_dsa& p) {
+    const int stride = std::max(p.k_row_stride, p.v_row_stride);
+    const bool large = int64_t(p.seqlen_k) * stride > (1LL << 30);
+    TORCH_CHECK(!large || stride < 8192, "Large BF16 token caches need a row stride below 16 KiB");
+    return large;
+}
+
 // Translate the Python-facing prefill request into the shared DSA param struct.
 // Values follow the MSA 128 contract: 64 q-heads packed into the seq dimension,
 // K and V as separate tensors, fp8 scales carried through.
@@ -75,8 +98,8 @@ Flash_fwd_mla_params_dsa make_prefill_params(const PrefillArgs& a, bool is_fp8,
 
     const int s_q = static_cast<int>(a.q.size(0));
     const int h_q = static_cast<int>(a.q.size(1));
-    const int h_kv = static_cast<int>(a.kv.size(1));
-    const int topk = static_cast<int>(a.indices.size(2));
+    const int h_kv = static_cast<int>(a.kv.size(-2));
+    const int topk = a.pages.k_end ? 2048 : static_cast<int>(a.indices.size(2));
 
     dst.layout = 1;
     dst.b = 1;
@@ -117,11 +140,11 @@ Flash_fwd_mla_params_dsa make_prefill_params(const PrefillArgs& a, bool is_fp8,
     dst.q_row_stride = dst.q_head_stride;
 
     dst.k_batch_stride = 0;
-    dst.k_row_stride = static_cast<int>(a.kv.stride(0));
-    dst.k_head_stride = static_cast<int>(a.kv.stride(1));
+    dst.k_row_stride = static_cast<int>(a.kv.stride(-3));
+    dst.k_head_stride = static_cast<int>(a.kv.stride(-2));
     dst.v_batch_stride = 0;
-    dst.v_row_stride = static_cast<int>(a.v.stride(0));
-    dst.v_head_stride = static_cast<int>(a.v.stride(1));
+    dst.v_row_stride = static_cast<int>(a.v.stride(-3));
+    dst.v_head_stride = static_cast<int>(a.v.stride(-2));
 
     dst.o_batch_stride = 0;
     dst.o_row_stride = h_q * a.d_v;
@@ -135,7 +158,7 @@ Flash_fwd_mla_params_dsa make_prefill_params(const PrefillArgs& a, bool is_fp8,
     // 128 path packs all q-heads of one token into the seq dimension, so a CTA
     // owns exactly one token worth of heads. 64:1 and 64:4 share this.
     dst.seqlen_q = s_q * h_q;
-    dst.seqlen_k = static_cast<int>(a.kv.size(0));
+    dst.seqlen_k = static_cast<int>(a.kv.numel() / (h_kv * 128));
     dst.max_seqlen = s_q;
     dst.is_bf16 = !is_fp8;
     dst.is_e4m3 = is_fp8;
@@ -156,7 +179,7 @@ Flash_fwd_mla_params_dsa make_prefill_params(const PrefillArgs& a, bool is_fp8,
 }
 
 
-// Decode split count. 64:1 has no splitkv kernel. For 64:4 the goal is to fill
+// Decode split count. 64:1 keeps a single split. For 64:4 the goal is to fill
 // the device: one CTA per (batch, token) is far too few at small batch.
 int msa128_default_num_splits(int b, int s_q, int h_kv, int num_sms) {
     if (h_kv != 4) return 1;
@@ -197,8 +220,8 @@ bool is_msa128_shape(int64_t d_qk, int64_t d_v, int64_t h_q, int64_t h_kv, int64
 }
 
 bool prefill(const PrefillArgs& args) {
-    if (!is_msa128_shape(args.q.size(-1), args.d_v, args.q.size(1), args.kv.size(1),
-                         args.indices.size(2))) {
+    if (!is_msa128_shape(args.q.size(-1), args.d_v, args.q.size(1), args.kv.size(-2),
+                         args.pages.k_end ? 2048 : args.indices.size(2))) {
         return false;
     }
     TORCH_CHECK(args.attn_sink.has_value() == false, "MSA128 prefill does not support attn_sink");
@@ -216,29 +239,23 @@ bool prefill(const PrefillArgs& args) {
         TORCH_CHECK(args.q_scale.has_value() && args.k_scale.has_value() &&
                         args.v_scale.has_value(),
                     "MSA128 FP8 prefill requires q_scale, k_scale, v_scale");
-        TORCH_CHECK(args.kv.size(1) == 4, "MSA128 FP8 prefill only supports 64:4");
+        TORCH_CHECK(args.kv.size(-2) == 4, "MSA128 FP8 prefill only supports 64:4");
     }
 
     c10::cuda::CUDAGuard device_guard{args.q.device()};
     hipStream_t stream = reinterpret_cast<hipStream_t>(at::cuda::getCurrentCUDAStream().stream());
-    if (is_fp8) check_fp8_indices_if_enabled(args.indices);
+    if (is_fp8 && !args.pages.k_end) check_fp8_indices_if_enabled(args.indices);
 
     Flash_fwd_mla_params_dsa params = make_prefill_params(args, is_fp8, stream);
     params.cu_count = static_cast<int>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
 
-    if (is_fp8) {
+    share_single_kv_head(params);
+    if (args.pages.k_end) {
+        run_msa128_pages<BFloat16>(params, args.pages, stream);
+    } else if (is_fp8) {
         run_msa128_fp8_prefill_64x4_dispatch<BFloat16>(params, stream);
     } else {
-        // A single KV head is shared by all four groups of 16 Q heads.
-        // Reuse the same masked prefill path without materializing copies.
-        if (params.h_k == 1) {
-            params.h_k = 4;
-            params.ngroups = 16;
-            params.h_h_k_ratio = 0;
-            params.k_head_stride = 0;
-            params.v_head_stride = 0;
-            params.sparse_indices_head_stride = 0;
-        }
+        params.decode_use_c_load = needs_indexed_kv(params);
         run_msa128_prefill_nopage_64_dispatch<BFloat16>(params, stream);
     }
     const auto error = hipGetLastError();
@@ -254,7 +271,7 @@ decode(DecodeArgs& args,
     const int64_t d_qk = args.q.size(-1);
     const int64_t h_q = args.q.size(2);
     const int64_t h_kv = args.kv.size(2);
-    const int64_t topk = args.indices.size(-1);
+    const int64_t topk = args.pages.k_end ? 2048 : args.indices.size(-1);
     if (!is_msa128_shape(d_qk, args.d_v, h_q, h_kv, topk)) {
         return {};
     }
@@ -277,7 +294,7 @@ decode(DecodeArgs& args,
 
     c10::cuda::CUDAGuard device_guard{args.q.device()};
     hipStream_t stream = reinterpret_cast<hipStream_t>(at::cuda::getCurrentCUDAStream().stream());
-    if (is_fp8) check_fp8_indices_if_enabled(args.indices);
+    if (is_fp8 && !args.pages.k_end) check_fp8_indices_if_enabled(args.indices);
 
     const int b = static_cast<int>(args.q.size(0));
     const int s_q = static_cast<int>(args.q.size(1));
@@ -363,7 +380,7 @@ decode(DecodeArgs& args,
     dst.cu_count = static_cast<int>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
     dst.seqlenq_ngroups_swapped = true;
     dst.is_seqlens_k_cumulative = false;
-    dst.decode_use_c_load = padded_k_tokens > 32LL * 64 * 1024;
+    dst.decode_use_c_load = !is_fp8 && !args.pages.k_end && needs_indexed_kv(dst);
 
     int requested_num_splits =
         msa128_default_num_splits(b, s_q, static_cast<int>(h_kv), dst.cu_count);
@@ -420,7 +437,11 @@ decode(DecodeArgs& args,
         dst.oaccum_ptr = out_accum.data_ptr();
     }
 
-    if (is_fp8) {
+    // Choose splits using the original head count before broadcasting.
+    share_single_kv_head(dst);
+    if (args.pages.k_end) {
+        run_msa128_pages<BFloat16>(dst, args.pages, stream);
+    } else if (is_fp8) {
         run_msa128_fp8_decode_64x4_dispatch<BFloat16>(dst, stream);
     } else {
         run_msa128_prefill_nopage_64_dispatch<BFloat16>(dst, stream);

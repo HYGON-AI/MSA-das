@@ -55,6 +55,32 @@ struct Params {
     }
 };
 
+// A grouped producer writes [Q/G,H,K,G]. Positions beyond each live bound
+// need no initialization. Apply forced scores after masking, including
+// during a legacy tie replay.
+struct BoundedRow : ScoreRow {
+    int live;
+    __device__ __forceinline__ float load(int k, int limit) const {
+        return ScoreRow::load(k, min(live, limit));
+    }
+    __device__ __forceinline__ float operator[](int k) const {
+        return force(k, load(k, live));
+    }
+};
+
+struct GroupedParams : Params {
+    int pitch, width;
+    __device__ __forceinline__ BoundedRow row(int h, int q) const {
+        const int first = q & -pitch;
+        const int64_t off = (int64_t(first) * H + h * pitch) * width + q - first;
+        const int live = (unsigned(max(ends[q], 0)) + 127u) / 128u;
+        return {{scores + off, pitch, force_begin, force_end_start, nvp}, min(live, width)};
+    }
+    __device__ __forceinline__ int limit(int q) const {
+        return force_end_start < nvp ? K : Params::limit(q);
+    }
+};
+
 // The result occupies one DPP row. Keep all ten compare/exchange steps
 // within that row, including the final merge across the two 8-lane halves.
 template<int Size, int Stride>
@@ -132,8 +158,9 @@ __device__ __forceinline__ void reduce_waves(
 
 // Match BlockTopkSort's full-K partition, even when k_end is much shorter.
 // Whole chunks beyond the bound are -inf and cannot change a sorted wave.
+template<typename Row>
 __device__ __forceinline__ int legacy_id(
-    ScoreRow input, int K, int limit, MergeStorage<4>& tmp) {
+    Row input, int K, int limit, MergeStorage<4>& tmp) {
     const int lane = threadIdx.x % kWarpSize;
     const int span = ((K + kNumThreads - 1) / kNumThreads) * kWarpSize;
     const int start = (threadIdx.x / kWarpSize) * span;
@@ -215,15 +242,15 @@ __device__ __forceinline__ Page chunk_top16(Page (&x)[4]) {
     return winner;
 }
 
-template<int Chunks>
-__global__ __launch_bounds__(kWarpSize) void grouped_small_kernel(Params p) {
+template<int Chunks, typename Input>
+__global__ __launch_bounds__(kWarpSize) void grouped_small_kernel(Input p) {
     constexpr int rows = kWarpSize / kTopK;
     const int lane = threadIdx.x, col = lane % kTopK;
     const int base = blockIdx.x * rows, h = blockIdx.y;
     const int q = base + lane / kTopK;
     p.transposed = false;
     // Load consecutive Qs, then transpose into four independent DPP rows.
-    const ScoreRow input = p.row(h, min(base + lane % rows, p.Q - 1));
+    const auto input = p.row(h, min(base + lane % rows, p.Q - 1));
     Page pages[Chunks][4];
     #pragma unroll
     for (int c = 0; c < Chunks; ++c) {
@@ -281,12 +308,12 @@ __global__ __launch_bounds__(kWarpSize) void grouped_small_kernel(Params p) {
 
 // For K <= 256 each original wave has at most one 64-page chunk.
 // Preserve the exact network and (0 + 2) + (1 + 3) merge order.
-template<int Waves, bool CheckTail = false>
-__global__ __launch_bounds__(Waves * kWarpSize) void small_top16_kernel(Params p) {
+template<int Waves, bool CheckTail = false, typename Input>
+__global__ __launch_bounds__(Waves * kWarpSize) void small_top16_kernel(Input p) {
     const int tid = threadIdx.x, lane = tid % kWarpSize;
     const int q = blockIdx.x, h = blockIdx.y;
     p.transposed = false;
-    ScoreRow input = p.row(h, q);
+    auto input = p.row(h, q);
     int id = tid;
     float score = input.force(id, input.load(id, p.K));
     if constexpr (Waves == 1) {
@@ -387,14 +414,14 @@ struct SelectionStorage {
 // queries together. Each row has 64 disjoint groups (page ID modulo 64).
 // The 16th largest group maximum is a lower bound on the 16th score.
 // Keep every score >= that bound, including ties, without quantization.
-template<int Rows, int Items, bool TrackTies, int Waves>
+template<int Rows, int Items, bool TrackTies, int Waves, typename Input>
 __device__ __forceinline__ void select_candidates(
-    Params p, int q, int h, int limit, SelectionStorage<Rows, Waves, TrackTies>& s) {
+    Input p, int q, int h, int limit, SelectionStorage<Rows, Waves, TrackTies>& s) {
     const int tid = threadIdx.x + threadIdx.y * kNumThreads;
     const int lane = tid % kWarpSize, wave = tid / kWarpSize;
     const int row = tid % Rows, first = tid / Rows;
     constexpr int step = Rows == 1 ? Waves * kWarpSize : kWarpSize;
-    const ScoreRow input = p.row(h, min(q + row, p.Q - 1));
+    const auto input = p.row(h, min(q + row, p.Q - 1));
     float values[Items];
     // Keep independent reads in flight. Wide strided rows can saturate
     // the memory queues, so limit reordering as the column stride grows.
@@ -526,8 +553,8 @@ __device__ __forceinline__ void select_candidates(
     __syncthreads();
 }
 
-template<int Rows, int Items, int Waves = (Rows == 1 ? 4 : 8)>
-__global__ __launch_bounds__(Waves * kWarpSize) void select_top16_kernel(Params p) {
+template<int Rows, int Items, int Waves = (Rows == 1 ? 4 : 8), typename Input>
+__global__ __launch_bounds__(Waves * kWarpSize) void select_top16_kernel(Input p) {
     static_assert(Rows == 1 || Rows == 8);
     constexpr int chunks = Rows == 8 ? Items : Items * Waves;
     constexpr bool track_ties = chunks * kWarpSize <= kMaxGroupedPages;

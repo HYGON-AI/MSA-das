@@ -6,7 +6,7 @@ MSA-das 在海光 HCU 上实现 MiniMax Sparse Attention（MSA）和 MSA2。两�
 | --- | --- | --- |
 | Stage1 打分 | BF16 或 FP8，按 128-token 页打分 | Q8K8，按 16-token 逻辑块打分 |
 | Stage2 选择 | 每行每个索引头选 16 页 | 每行选最多 128 块，所有主 Q 头共享 |
-| Stage3 输入 | Expand 后的 2048 个 token 索引 | 逻辑块 ID 和有效长度，直接读取 KV |
+| Stage3 输入 | gfx938 可直接传 16 个页 ID 和 `k_end`，兼容 2048 个 token 索引 | 逻辑块 ID 和有效长度，直接读取 KV |
 | 主 Attention | 64 个 Q 头，Q/K/V 均为 D128 | 128 个 Q 头，Q/K 为 D256，V 为 D192 |
 | 数据类型 | BF16 支持 1 或 4 个 KV 头，FP8 E4M3FN 支持 4 个 KV 头，按张量缩放 | Q8KV8，K 和 V 共用一份 FP8 缓存 |
 
@@ -102,12 +102,13 @@ zip -qr out/ci_test_gfx938.zip ci_test LICENSE -i '*.py' LICENSE
 
 ### MSA
 
-[MSA 测试目录](tests/msa_test/) 里的脚本可单独运行。Stage1 见[快速测试](#运行快速测试)。以下命令验证 Stage2 选页和动态边界、Expand 以及 Stage3 的 FP8 Prefill Graph 回放。
+[MSA 测试目录](tests/msa_test/) 里的脚本可单独运行。Stage1 见[快速测试](#运行快速测试)。以下命令验证 Stage2 选页和动态边界、Expand、直接按页读取 KV 以及 Stage3 的 FP8 Prefill Graph 回放。
 
 ```bash
 python3 tests/msa_test/test_msa128_stage2.py
 python3 tests/msa_test/test_msa128_live_topk.py
 python3 tests/msa_test/test_msa128_expand.py
+python3 tests/msa_test/test_msa128_paged_attention.py
 python3 tests/msa_test/test_msa128_fp8_prefill_graph.py
 ```
 
@@ -149,6 +150,13 @@ python3 tests/msa_test/benchmark_msa128_stage2.py --suite quick --k-end both --o
     --csv out/msa_stage2/quick.csv
 ```
 
+**MSA 三阶段** 的[分页对照脚本](tests/msa_test/benchmark_msa128_paged_attention.py)在同一组随机页表上测量原流程、仅去掉 Expand 和同时使用联合选页的延迟。CSV 同时记录选页和 Attention 的分段时间。脚本先核对页号、输出和统计量，再交错计时 Graph 回放，取 GPU Event 中位数。用 `--suite quick` 快速覆盖 BF16 和 FP8 的 Prefill、Decode、Verify8。用 `--suite edge` 单独测 1153 页边界和超长满表，最大 KV 长度为 1048576，BF16 最大样本仅 K/V 和索引 K 就需要约 21 GiB 显存。
+
+```bash
+python3 tests/msa_test/benchmark_msa128_paged_attention.py --suite typical \
+    --csv out/msa_stage2/paged_attention.csv
+```
+
 **MSA** 的 FP8 Stage3 脚本先检查正确性，再测性能。只检查正确性时，在命令前加 `MSA128_CORRECTNESS_ONLY=1`。
 
 ```bash
@@ -176,15 +184,22 @@ python3 tests/msa2_test/938/benchmark_msa2_stage3_fp8.py \
 
 ## MSA 调用
 
-1. `msa128_stage1_page_max` 返回每页可见 token 的最大 QK 点积，尚未乘 Softmax 缩放系数。`is_prefill`、`is_decode`、`is_verify` 必须恰有一个为真。
-2. `msa128_stage2_topk_select` 按页号升序返回 16 个逻辑页 ID，不足处填 `-1`。
-3. `msa128_expand_block_indexes` 处理因果掩码、有效长度和页表映射，生成 Stage3 所需的 token 索引。
-4. Prefill 调用 `flash_mla_sparse_fwd`，返回 BF16 输出、FP32 最大 logits 和 LSE。Decode 调用 `flash_mla_with_kvcache`，通过 `get_mla_metadata()` 获取调度元数据，返回 BF16 输出和形状为 `[B, H, Q]` 的 FP32 LSE。
+gfx938 上可以将 Stage2 的 Top16 逻辑页号直接传给 Stage3，省去 `msa128_expand_block_indexes` 和每行每头 2048 个 int32 token 索引。每页 128 个 token。BF16 支持 1 或 4 个 KV 头，FP8 E4M3FN 支持 4 个 KV 头。
+
+1. **选页**。每个请求的 Q 长度相同时，调用 `msa128_select_pages(index_q, index_k, page_table, k_end)`，返回 int32 `[B*Q, 4, 16]`。索引 Q 为 `[B, Q, 4, 128]`，索引 K 为 `[物理页数, 1, 128, 128]`。Q=1 和 Q=8 分别走 Decode 和 Verify8，其余长度走 Prefill。FP8 需传索引张量的 FP32 设备标量 `q_scale`、`k_scale`。
+2. **变长 Q 或需要分数**。继续用 `msa128_stage1_page_max` 和 `msa128_stage2_topk_select`。Stage1 的 `is_prefill`、`is_decode`、`is_verify` 恰有一个为真。Stage2 返回升序逻辑页号，末尾用 `-1` 补齐。两种选页方式都能直接接 Stage3。
+3. **按页计算**。用 `indices=pages` 和 `k_end=ends` 调用 Prefill 或 Decode，保留默认的 `causal=False`。设备 int32 `k_end[B*Q]` 是每行在所属请求内的可见 token 数，已包含因果边界和实际 KV 长度。索引和主 Attention 共用逻辑坐标，物理页顺序不同的两个池应分别传各自的映射。主 KV 可用 `[页数, 128, Hkv, 128]` 或 `[页数, Hkv, 128, 128]`。Q/K/V 地址及行起点须按 16 字节对齐。
+
+`page_table[B, P]` 中每行按逻辑页号索引物理页。联合选页以 P 确定打分容量，默认 `num_valid_pages=P`。保持与旧流程相同的容量、`num_valid_pages` 和 forced 参数，可以保留同分选页结果。强制尾页以全局 `num_valid_pages` 为准。每行不可见部分由 `k_end` 屏蔽。Graph 回放时可以原地更新页表和 `k_end`。
+
+联合选页输出 4 组页号，对应 64∶4 Attention。BF16 64∶1 直接传单组页号。切换 Decode 的页索引和 token 索引时，分别创建调度元数据。捕获 FP8 Decode Graph 时使用自动分片或 CPU 标量分片数。
+
+BF16 单 token Decode 在超长满表上建议先测 `--suite edge`。例如 B=8、KV=1048576 时，独立 Stage1 和 Stage2 接按页 Stage3 更快。页表容量很大而可见前缀很短时，联合选页能跳过大量无效工作。
 
 <details>
-<summary>运行 MSA 的 BF16 Prefill 示例</summary>
+<summary>运行 MSA 的 BF16 Prefill 和 Decode 示例</summary>
 
-单请求使用 4 个索引 Q 头选页，供主 Attention 的 4 个 KV 头使用。Q 对应 4096 个 KV token 的最后 32 个位置。
+示例中两个请求各有 4096 个 KV token，Prefill 计算最后 32 个位置，Decode 计算最后一个位置。将 Decode 的 `q_len` 改为 8 即可使用同一份 KV 缓存做 Verify8。
 
 ```python
 import torch
@@ -193,20 +208,38 @@ import msa
 def bf16(*shape):
     return torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
 
-q_len, kv_len = 32, 4096
-scores = msa.msa128_stage1_page_max(bf16(q_len, 4, 128), bf16(kv_len, 1, 128))
-pages = msa.msa128_stage2_topk_select(scores, num_valid_pages=kv_len // 128)
-tokens = msa.msa128_expand_block_indexes(
-    pages, qo_offset=kv_len - q_len, seqused_k=kv_len
-)
+batch, kv_len = 2, 4096
+pool = batch * (kv_len // 128)
+ints = dict(device="cuda", dtype=torch.int32)
+table = torch.arange(pool, **ints).view(batch, -1)
+index_k = bf16(pool, 1, 128, 128)
+k, v = (bf16(pool, 128, 4, 128) for _ in range(2))
+
+def select(q_len):
+    ends = torch.arange(kv_len - q_len + 1, kv_len + 1, **ints).repeat(batch)
+    pages = msa.msa128_select_pages(bf16(batch, q_len, 4, 128), index_k, table, ends)
+    return pages, ends
+
+q_len = 32
+pages, ends = select(q_len)
 out, max_logits, lse = msa.flash_mla_sparse_fwd(
-    bf16(q_len, 64, 128), bf16(kv_len, 4, 128), tokens,
-    sm_scale=128**-0.5, v=bf16(kv_len, 4, 128)
+    bf16(batch * q_len, 64, 128), k, pages, 128**-0.5, v=v, k_end=ends,
+    page_table=table, cu_seqlens_q=torch.arange(batch + 1, **ints) * q_len,
 )
-print(out.shape, out.dtype)  # [32, 64, 128], torch.bfloat16
+print(out.shape, lse.shape)  # [64, 64, 128], [64, 64]
+
+q_len = 1
+pages, ends = select(q_len)
+out, lse = msa.flash_mla_with_kvcache(
+    bf16(batch, q_len, 64, 128), k, table, None, 128, msa.get_mla_metadata()[0],
+    indices=pages, v_cache=v, k_end=ends,
+)
+print(out.shape, lse.shape)  # [2, 1, 64, 128], [2, 64, 1]
 ```
 
 </details>
+
+多请求 Prefill 的 `cu_seqlens_q` 是长度为 B+1 的设备 int32 前缀和。Decode 用 `block_table` 参数传页表。Stage3 也支持扁平页表和 `kv_page_indptr`，Prefill 将扁平页表传给 `kv_indices`，Decode 传给 `block_table`。省略映射表示逻辑页号与物理页号相同。需要显式 token 索引的调用方仍可调用 `msa128_expand_block_indexes`，将 `[..., 2048]` 直接传给 Stage3。
 
 ## MSA2 调用
 
@@ -296,6 +329,8 @@ Python 导出见 [msa/__init__.py](msa/__init__.py)。MSA 的 [索引接口](msa
 | `MSA128_FP8_PREFILL_SLOTS`（Stage3 v2） | `2` | `2` |
 | `FLASH_MLA_BF16_MSA_FORCE_SPLITS`（MSA Stage3 Decode） | 64∶1 仅 `1`。64∶4 的 BF16 支持 `1/2/4/8/16/32`，FP8 支持 `1/2/4/8/16` | 自动 |
 | `MSA2_PREFILL_CTAS_PER_CU`（MSA2 Stage1） | 正整数，调整后需重新捕获 Graph | 按输入形状选择 |
+
+`MSA_STAGE1_*` 环境变量用于独立打分接口。联合选页使用专门的固定长度分派。按页输入的 FP8 Prefill 固定使用 v2，Decode 分片设置与 token 接口相同。
 
 **MSA2 Stage1 的调度与量化**
 

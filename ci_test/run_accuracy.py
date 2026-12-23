@@ -14,6 +14,7 @@ MSA = [
     "test_msa128_stage2.py",
     "test_msa128_live_topk.py",
     "test_msa128_expand.py",
+    "test_msa128_paged_attention.py",
     "test_msa128_sparse_prefill.py",
     "test_msa128_sparse_decoding.py",
     "test_msa128_splitkv.py",

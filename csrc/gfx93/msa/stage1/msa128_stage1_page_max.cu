@@ -17,7 +17,8 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include "api/msa128.h"
-#include "msa128_stage1_common.cuh"
+#include "msa128_stage1_fixed.cuh"
+#include "gfx93/msa/stage2/msa128_stage2_launch.h"
 #include "msa128_stage1_dispatch.h"
 
 namespace {
@@ -587,4 +588,108 @@ at::Tensor msa128_stage1_page_max(
         work_ptr, B, batch_pair ? total_work / 2 : total_work, Hq, Hkv, M,
         max_k_tiles, batch_pair, stream, q_scale_ptr, k_scale_ptr);
     return scores;
+}
+
+namespace {
+
+int fixed_pages_per_group(int batch, int q_len, int pages, bool fp8, int cus) {
+    const bool decode = q_len == 1 || q_len == 8;
+    if (decode && fp8) {
+        // Each CTA has four waves and uses 16 KiB LDS. Fill a whole
+        // number of rounds at four CTAs per CU, with at most 64 pages
+        // per CTA. Round the group size up to one page per wave.
+        constexpr int max_pages = 64;
+        const int slots = 4 * cus;
+        const int blocks = batch * ((pages + max_pages - 1) / max_pages);
+        const int rounds = (blocks + slots - 1) / slots;
+        const int groups = rounds * slots / batch;
+        return 4 * ((pages + 4 * groups - 1) / (4 * groups));
+    }
+    const auto sel = decode
+        ? stage1_detail::make(Stage1Kernel::kDecodeBf16V2, kDecodeV2BlockM, kDecodeV2Pages)
+        : stage1_detail::make(fp8 ? Stage1Kernel::kPrefillFp8V8 : Stage1Kernel::kPrefillBf16V10,
+                              kPrefillBlockM, kPrefillPages);
+    const int tiles = (q_len * 4 + sel.block_m - 1) / sel.block_m;
+    return stage1_choose_pages(sel, cus, [&](int n) {
+        return int64_t(batch) * tiles * ((pages + n - 1) / n);
+    });
+}
+
+}  // namespace
+
+at::Tensor msa128_select_pages(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& page_table,
+    const at::Tensor& k_end, int64_t num_valid_pages, int64_t force_begin_blocks,
+    int64_t force_end_blocks, const std::optional<at::Tensor>& q_scale,
+    const std::optional<at::Tensor>& k_scale) {
+    TORCH_CHECK(q.is_cuda() && q.device() == k.device() && q.device() == page_table.device() &&
+                    q.device() == k_end.device(), "MSA index inputs must share a GPU");
+    c10::cuda::CUDAGuard guard{q.device()};
+    const auto* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(stage1_arch_from_name(prop->gcnArchName) == Stage1Arch::kGfx938,
+                "MSA fixed page selection requires gfx938");
+    const bool fp8 = q.scalar_type() == at::kFloat8_e4m3fn;
+    TORCH_CHECK(q.dim() == 4 && q.size(0) > 0 && q.size(0) <= 65535 && q.size(1) > 0 &&
+                    q.size(2) == 4 && q.size(3) == 128 && q.numel() <= INT_MAX / 2,
+                "Expected index Q [batch, q, 4, 128]");
+    TORCH_CHECK(k.dim() == 4 && k.size(0) > 0 && k.size(0) <= INT_MAX &&
+                    k.size(1) == 1 && k.size(2) == 128 && k.size(3) == 128,
+                "Expected index K [pages, 1, 128, 128]");
+    TORCH_CHECK(q.is_contiguous() && k.is_contiguous() && q.dtype() == k.dtype() &&
+                    (fp8 || q.scalar_type() == at::kBFloat16) &&
+                    reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(k.data_ptr()) % 16 == 0,
+                "MSA index Q/K must be contiguous, 16-byte aligned BF16 or FP8 E4M3FN");
+    for (const auto* scale : {&q_scale, &k_scale}) {
+        TORCH_CHECK(fp8 ? (*scale && (*scale)->device() == q.device() &&
+                                  (*scale)->scalar_type() == at::kFloat && (*scale)->numel() == 1)
+                        : !*scale,
+                    "Only FP8 selection needs q_scale and k_scale float32 GPU scalars");
+    }
+    const int b = q.size(0), nq = q.size(1);
+    TORCH_CHECK(k_end.dim() == 1 && k_end.numel() == b * nq && k_end.scalar_type() == at::kInt &&
+                    k_end.is_contiguous(), "Expected contiguous int32 k_end[batch * q]");
+    TORCH_CHECK(page_table.dim() == 2 && page_table.size(0) == b && page_table.size(1) > 0 &&
+                    page_table.size(1) <= 12160 && page_table.stride(1) == 1 &&
+                    page_table.stride(0) <= INT_MAX / b && page_table.scalar_type() == at::kInt,
+                "Expected an int32 [batch, pages] table with contiguous rows");
+    const int pages = page_table.size(1);
+    const int padded = align_max_k_tiles(pages * kPageSize);
+    if (num_valid_pages <= 0) num_valid_pages = pages;
+    TORCH_CHECK(num_valid_pages <= padded && force_begin_blocks >= 0 && force_begin_blocks <= 16 &&
+                    force_end_blocks >= 0 && force_end_blocks <= 16 - force_begin_blocks,
+                "Invalid page count or forced blocks");
+    const bool prefill = nq != 1 && nq != 8;
+    const auto stream = reinterpret_cast<hipStream_t>(at::cuda::getCurrentCUDAStream().stream());
+    const int group = fixed_pages_per_group(b, nq, pages, fp8, prop->multiProcessorCount);
+    const bool interleave = !prefill && fp8;
+    // Top16 groups eight queries for medium widths. Wider tables use the
+    // per-row kernel, which benefits from a smaller stride.
+    const int pitch = prefill ? (padded > 2048 ? 4 : 8) : (nq == 1 && b < 8 ? 1 : 8);
+    const int score_rows = (b * nq + pitch - 1) / pitch * pitch;
+    TORCH_CHECK(4LL * pages * score_rows <= INT_MAX, "MSA grouped score workspace is too large");
+    auto out = at::empty({b * nq, 4, 16}, q.options().dtype(at::kInt));
+    // All physical candidates fit in Top16. k_end and invalid mappings
+    // are applied inside attention, just as they are in explicit Expand.
+    if (pages <= 16 && num_valid_pages <= 16) {
+        msa128_select_top16(nullptr, nullptr, out.data_ptr<int>(), padded, b * nq, num_valid_pages,
+                           force_begin_blocks, force_end_blocks, pages, pitch, stream);
+        return out;
+    }
+    auto scores = at::empty({4, pages, score_rows}, q.options().dtype(at::kFloat));
+    Msa128SelectParams p{q.data_ptr(), k.data_ptr(), scores.data_ptr<float>(),
+        k_end.data_ptr<int>(), page_table.data_ptr<int>(),
+        fp8 ? q_scale->data_ptr<float>() : nullptr, fp8 ? k_scale->data_ptr<float>() : nullptr,
+        b, nq, padded, {pages, int(page_table.stride(0)), int(k.size(0)), group, pitch, nq, interleave}};
+    if (prefill) {
+        if (fp8) launch_msa128_select_prefill_fp8(p, stream);
+        else launch_msa128_select_prefill_bf16(p, stream);
+    } else {
+        if (fp8) launch_msa128_select_fp8(p, stream);
+        else launch_msa128_select_bf16(p, stream);
+    }
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "MSA fixed page score launch failed");
+    msa128_select_top16(p.scores, p.ends, out.data_ptr<int>(), padded, b * nq, num_valid_pages,
+                       force_begin_blocks, force_end_blocks, pages, pitch, stream);
+    return out;
 }
