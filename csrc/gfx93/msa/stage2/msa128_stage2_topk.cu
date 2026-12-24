@@ -15,6 +15,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include "api/msa128.h"
+#include "msa128_stage2_launch.h"
 #include "msa128_stage2_topk_gfx938.cuh"
 
 namespace {
@@ -189,7 +190,8 @@ void launch_transpose_force(const float* in,
     }
 }
 
-void launch_gfx938(msa128_stage2::gfx938::Params p, hipStream_t stream) {
+template<typename Input = msa128_stage2::gfx938::Params>
+void launch_gfx938(Input p, hipStream_t stream) {
     using namespace msa128_stage2::gfx938;
     const dim3 grid(p.Q, p.H);
     // Four queries per wave amortize the sorting network when the grid
@@ -230,6 +232,19 @@ void launch_gfx938(msa128_stage2::gfx938::Params p, hipStream_t stream) {
 }
 
 }  // namespace
+
+void msa128_select_top16(const float* scores, const int* ends, int* out, int K, int Q,
+                         int nvp, int begin, int last, int width, int pitch, hipStream_t stream) {
+    if (!scores) {
+        launch_identity(out, Q, 4, K, nvp, stream);
+    } else {
+        const int suffix = last > nvp ? nvp : nvp - last;
+        msa128_stage2::gfx938::GroupedParams p{
+            {scores, ends, out, K, Q, 4, nvp, begin, suffix, false}, pitch, width};
+        launch_gfx938(p, stream);
+    }
+    TORCH_CHECK(hipGetLastError() == hipSuccess, "MSA grouped Top16 launch failed");
+}
 
 at::Tensor msa128_stage2_topk_select(
     const at::Tensor& max_score,

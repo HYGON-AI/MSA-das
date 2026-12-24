@@ -645,7 +645,7 @@ __forceinline__ __device__ void qk_gemm_msa128_h4_topk2048_fast(
     }
 }
 
-template<bool NeedIndexGuard, int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N, int STAGES, typename Element, typename ElementAccum, bool Is_even_MN, bool Is_FlashMLA>
+template<bool NeedIndexGuard, int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N, int STAGES, typename Element, typename ElementAccum, bool Is_even_MN, bool Is_FlashMLA, typename Index, bool Indexed>
 __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
         vec4_uint qv_ptr,
         vec4_uint q_ptr,
@@ -661,7 +661,7 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
         int __seqlen_q_stride,
         int seqlen_k_stride,
         int seqlen_v_stride,
-        int* index_lds_base,
+        Index index_warp,
         int batch_stride_k,
         int batch_stride_v,
         int n_loop,
@@ -682,7 +682,6 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
     constexpr int PANEL_BYTES = PANEL_ELEMS * ELEMENT_BYTES;
     constexpr int SLOT_ELEMS = 32 * 64;                  // two panels = 64x32 half
     constexpr int SLOT_BYTES = SLOT_ELEMS * ELEMENT_BYTES;
-    constexpr int INDEX_H_STRIDE = 256;
 
     __builtin_amdgcn_sched_barrier(0);
     for (int ii = 0; ii < (WARP_M / 16) * (kBlockN / 32); ++ii) {
@@ -696,7 +695,6 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
     int tid = threadIdx.x % 64;
     union_vec4_f16x2<Element> k_reg[2];
     int k_lds_base = reinterpret_cast<size_t>(k_lds);
-    int* index_warp = index_lds_base + warp_id * INDEX_H_STRIDE;
 
     // Each wave owns two 16-token x 64-dimension panels in LDS.
     // Drain a panel to VGPRs, then replace it while computing its QK.
@@ -708,13 +706,13 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
         const int idx = flash::msa128_nonneg_index(
             index_warp[n_loop * kBlockN + g * 32 + slot * 16 + tid / 4]);
         const int lane_dword = ((4 - (tid / 8) % 4 + tid % 4) % 4) * 4;
-        const int voff = lane_dword + idx * seqlen_k_stride * ELEMENT_BYTES / 4
-                       + k_head_stride * ELEMENT_BYTES / 4;
+        const int voff = lane_dword + k_head_stride * ELEMENT_BYTES / 4;
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int off = (warp_id * SLOT_ELEMS + slot * PANEL_ELEMS + h * 32 * 16)
                           * ELEMENT_BYTES / 4;
-            inline_buffer_load_dwordx4_lds(k_lds, k_ptr_base, off, half * 32 + h * 16, voff);
+            flash::msa128_load_kv<Indexed>(k_lds, k_ptr_base, off, half * 32 + h * 16,
+                                            voff, idx, seqlen_k_stride);
         }
     };
     issue(0);
@@ -1314,7 +1312,7 @@ __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888(
     }
 }
 
-template<bool DecodeCLoad, int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N, int STAGES, typename Element, typename ElementAccum, bool Is_even_MN, bool Is_FlashMLA>
+template<bool DecodeCLoad, int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N, int STAGES, typename Element, typename ElementAccum, bool Is_even_MN, bool Is_FlashMLA, typename Index>
 __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888_0(
         vec4_uint qv_ptr,
         vec4_uint q_ptr,
@@ -1330,7 +1328,7 @@ __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888_0(
         int __seqlen_q_stride,
         int seqlen_k_stride,
         int seqlen_v_stride,
-        int* index_ptr,
+        Index index_ptr,
         int batch_stride_k,
         int batch_stride_v,
         int page_block_size,
@@ -1374,8 +1372,7 @@ __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888_0(
     int k_lds_base = reinterpret_cast<size_t>(k_lds);
 
     for (int i = 3; i >= 0; i--) {
-        int g_offset_v = ((4 - (tid / 8) % 4) * 4 + tid % 4 * 4) % 16
-                       + index_topk[i] * seqlen_k_stride * ELEMENT_BYTES / 4;
+        const int g_offset_v = ((4 - (tid / 8) % 4) * 4 + tid % 4 * 4) % 16;
         int k_stage_id = 0;
 
         // flash::wait_all_warp_arrived();
@@ -1384,7 +1381,8 @@ __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888_0(
             int lds_offset = __builtin_amdgcn_readfirstlane(
                 (warp_id * 2 * STAGE_ELEMS + k_stage_id * STAGE_ELEMS + col_part * 32 * 16) * ELEMENT_BYTES / 4);
             int g_offset_s = 32 + col_part * 16;
-            inline_buffer_load_dwordx4_lds(k_lds, k_ptr, lds_offset, g_offset_s, g_offset_v);
+            flash::msa128_load_kv<DecodeCLoad>(k_lds, k_ptr, lds_offset, g_offset_s,
+                                               g_offset_v, index_topk[i], seqlen_k_stride);
         }
 
         if constexpr (STAGES == 2) {
@@ -1397,7 +1395,8 @@ __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888_0(
             int lds_offset = __builtin_amdgcn_readfirstlane(
                 (warp_id * 2 * STAGE_ELEMS + k_stage_id * STAGE_ELEMS + col_part * 32 * 16) * ELEMENT_BYTES / 4);
             int g_offset_s = 0 + col_part * 16;
-            inline_buffer_load_dwordx4_lds(k_lds, k_ptr, lds_offset, g_offset_s, g_offset_v);
+            flash::msa128_load_kv<DecodeCLoad>(k_lds, k_ptr, lds_offset, g_offset_s,
+                                               g_offset_v, index_topk[i], seqlen_k_stride);
         }
 
         flash::wait_buffer_data_arrived<false>(K_LOAD_REQUESTS);

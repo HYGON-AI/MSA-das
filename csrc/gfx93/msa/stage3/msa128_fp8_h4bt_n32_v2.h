@@ -79,7 +79,7 @@ __forceinline__ __device__ void msa128_fp8_v2_build_group_meta(
         }
         if (c == 0) idx0 = v.x;
     }
-    meta_idx0 = idx0 < 0 ? 0 : idx0;
+    meta_idx0 = first_invalid == 0 ? 0 : idx0;
     meta_nvalid = first_invalid;
 }
 
@@ -148,7 +148,9 @@ struct Msa128Fp8V2Stream {
         const int group = b * 4 + g;
         const int idx0 = __builtin_amdgcn_readlane(meta_idx0, group);
         const int n_valid = __builtin_amdgcn_readlane(meta_nvalid, group);
-        const int nm_filter = (n_valid == 0) ? 0 : inline_min_max<0, 32>(32 - n_valid);
+        // Empty groups still advance the MLS pipeline. Read only row 0 so
+        // even a cache shorter than 32 tokens stays within the allocation.
+        const int nm_filter = inline_min_max<0, 31>(32 - n_valid);
         msa128_fp8_issue_kv_mls(
             lds, is_k ? k_base : v_base, is_k ? k_stride : v_stride,
             idx0, half * 64, slot_lds_bytes(pos), nm_filter,

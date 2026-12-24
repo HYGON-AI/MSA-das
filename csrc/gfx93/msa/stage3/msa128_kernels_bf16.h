@@ -14,6 +14,13 @@
 
 namespace flash {
 
+template<bool Indexed, typename Element>
+__device__ __forceinline__ vec4_uint msa128_kv_descriptor(Element* ptr, int stride, int rows) {
+    if constexpr (Indexed) return prepare_for_buffer_load_with_stride_bound(ptr, stride, rows);
+    return tcp_cache_swizzle_func<64, Element>(ptr);
+}
+
+
 template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_prefix, bool Is_causal, bool Is_even_MN, bool Is_even_K, bool Return_softmax, bool Is_MTP, int Layout, bool NeedIndexGuard, typename Params>
 __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa_prefill_topk2048_fast_nopage_64(const Params params) {
 #if defined(__gfx938__)
@@ -759,7 +766,7 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
             + query_idx * params.sparse_indices_row_stride
             + kv_head * params.sparse_indices_head_stride;
 
-        int row_offset_q = bidb * int64_t(params.q_batch_stride) + query_idx * int64_t(params.q_token_stride)
+        int64_t row_offset_q = bidb * int64_t(params.q_batch_stride) + query_idx * int64_t(params.q_token_stride)
                          + (kv_head - warp_id) * WARP_M * params.q_head_stride;
         int row_offset_k = kv_head * params.k_head_stride;
         int row_offset_v = kv_head * params.v_head_stride;
@@ -772,14 +779,22 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
         if constexpr (!Is_FlashMLA)
             qv_ptr = prepare_for_matrix_load<kHeadDim>(reinterpret_cast<Element*>(params.qv_ptr) + 0);
         auto k_ptr = prepare_for_matrix_load<kHeadDim>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
-        auto k_ptr_buffer = tcp_cache_swizzle_func<64, Element>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
+        auto k_ptr_buffer = msa128_kv_descriptor<DecodeCLoad>(
+            reinterpret_cast<Element*>(params.k_ptr) + row_offset_k, params.k_row_stride, params.seqlen_k);
         auto v_ptr = prepare_for_matrix_load<kHeadDimV>(reinterpret_cast<Element*>(params.v_ptr) + row_offset_v);
-        auto v_ptr_buffer = tcp_cache_swizzle_func<64, Element>(reinterpret_cast<Element*>(params.v_ptr) + row_offset_v);
+        auto v_ptr_buffer = msa128_kv_descriptor<DecodeCLoad>(
+            reinterpret_cast<Element*>(params.v_ptr) + row_offset_v, params.v_row_stride, params.seqlen_k);
         auto index_ptr_buffer = tcp_cache_swizzle_func<0, int>(reinterpret_cast<int*>(index_ptr));
         auto k_faker = reinterpret_cast<Element*>(params.k_ptr) + row_offset_k;
         auto v_faker = reinterpret_cast<Element*>(params.v_ptr) + row_offset_v;
 
         int tid = threadIdx.x % 64;
+        constexpr bool Paged = msa128_page_input<Params>;
+        using Index = std::conditional_t<Paged, Msa128TileIndices, int*>;
+        Msa128Page page{};
+        if constexpr (Paged) {
+            page = msa128_lookup_page(params, index_ptr, tid, bidb, query_idx);
+        }
 
         vec_Accum<ElementAccum> scores_max[WARP_M / 16];
         vec_Accum<ElementAccum> scores_sum[WARP_M / 16];
@@ -810,32 +825,45 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
         prefetch_q_to_lds_mls_ds_576_512_1<kHeadDim, kBlockM, 64, WARP_M, Element, Is_even_MN>(q_ptr, q_lds, warp_id, seqlen_q_stride, warp_seqq_limit);
         QK_GEMM_FUNC_new(q_ptr, q_ptr, k_ptr_buffer, v_ptr_buffer, q_lds, k_lds, v_lds, q_reg, warp_id, seqlen_qv_stride, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_ptr, params.k_batch_stride, params.v_batch_stride, warp_seqq_limit);
         flash::wait_all_warp_arrived();
-        auto QK_GEMM_FUNC = &qk_gemm_msa128_decode_h4_nopage_64_new_888_0<DecodeCLoad, kHeadDim, kHeadDimV, kBlockM, kBlockN, 64, WARP_M, WARP_N, STAGES, Element, ElementAccum, Is_even_MN, Is_FlashMLA>;
-        auto PV_GEMM_FUNC_IN_MASK = &pv_gemm_msa128_decode_h4_nopage_64_new_999_1<DecodeCLoad, false, kHeadDim, kHeadDimV, kBlockM, kHeadDimV, kBlockN, WARP_M, kHeadDimV, STAGES, Element, ElementAccum, Is_even_MN>;
-        auto PV_GEMM_PREFETCH_V = &pv_gemm_msa128_decode_prefetch_v<DecodeCLoad, false, kHeadDim, kHeadDimV, kBlockM, kHeadDimV, kBlockN, WARP_M, kHeadDimV, STAGES, Element, ElementAccum, Is_even_MN>;
+        auto QK_GEMM_FUNC = &qk_gemm_msa128_decode_h4_nopage_64_new_888_0<DecodeCLoad, kHeadDim, kHeadDimV, kBlockM, kBlockN, 64, WARP_M, WARP_N, STAGES, Element, ElementAccum, Is_even_MN, Is_FlashMLA, Index>;
+        auto PV_GEMM_FUNC_IN_MASK = &pv_gemm_msa128_decode_h4_nopage_64_new_999_1<DecodeCLoad, false, kHeadDim, kHeadDimV, kBlockM, kHeadDimV, kBlockN, WARP_M, kHeadDimV, STAGES, Element, ElementAccum, Is_even_MN, Index>;
+        auto PV_GEMM_PREFETCH_V = &pv_gemm_msa128_decode_prefetch_v<DecodeCLoad, false, kHeadDim, kHeadDimV, kBlockM, kHeadDimV, kBlockN, WARP_M, kHeadDimV, STAGES, Element, ElementAccum, Is_even_MN, Index>;
 
         for (int n_block_loop = n_block_min; n_block_loop < n_block_max; ++n_block_loop) {
-            if (n_block_loop == n_block_min || (n_block_loop % 4) == 0) {
-                int lds_offset = __builtin_amdgcn_readfirstlane(warp_id * 256);
-                int g_offset_s = (n_block_loop / 4) * 4 * 64;  // 会多加载
-                int g_offset_v = tid * 4;
-                inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
-                flash::wait_buffer_data_arrived<false>(0);
-                if constexpr (NeedIndexGuard) {
-                    int index_offset = warp_id * 256 + tid * 4;
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        int index_value = index_lds[index_offset + i];
-                        index_lds[index_offset + i] = (index_value < 0 || index_value >= params.seqlen_k) ? -1 : index_value;
+            Index index_warp;
+            int n_loop_local;
+            if constexpr (Paged) {
+                const auto tile = msa128_page_tile<kBlockN>(page, n_block_loop);
+                if (tile.count <= 0) continue;
+                const int64_t base = tile.base;
+                k_ptr_buffer = tcp_cache_swizzle_func<64, Element>(
+                    reinterpret_cast<Element*>(params.k_ptr) + row_offset_k + base * seqlen_k_stride);
+                v_ptr_buffer = tcp_cache_swizzle_func<64, Element>(
+                    reinterpret_cast<Element*>(params.v_ptr) + row_offset_v + base * seqlen_v_stride);
+                index_warp = {tile.count};
+                n_loop_local = 0;
+            } else {
+                if (n_block_loop == n_block_min || (n_block_loop % 4) == 0) {
+                    int lds_offset = __builtin_amdgcn_readfirstlane(warp_id * 256);
+                    int g_offset_s = (n_block_loop / 4) * 4 * 64;  // 会多加载
+                    int g_offset_v = tid * 4;
+                    inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
+                    flash::wait_buffer_data_arrived<false>(0);
+                    if constexpr (NeedIndexGuard) {
+                        int index_offset = warp_id * 256 + tid * 4;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            int index_value = index_lds[index_offset + i];
+                            index_lds[index_offset + i] = (index_value < 0 || index_value >= params.seqlen_k) ? -1 : index_value;
+                        }
+                        flash::wait_all_warp_arrived();
                     }
-                    flash::wait_all_warp_arrived();
                 }
+                n_loop_local = n_block_loop % 4;
+                index_warp = index_lds + warp_id * 256;
             }
-
-            int n_loop_local = n_block_loop % 4;
             int warp_offset_in_seqkv = n_loop_local * kBlockN;
             int warp_seqkv_limit = Is_even_MN ? 0 : 2048 - n_block_loop * kBlockN;
-            int* index_warp = index_lds + warp_id * 256;
 
             vec4_Accum<ElementAccum> s_reg[(WARP_M / 16) * (kBlockN / 32)][2];
             QK_GEMM_FUNC(q_ptr, q_ptr, k_ptr_buffer, k_faker, q_lds, k_lds, v_lds, q_reg, s_reg, warp_id, seqlen_qv_stride, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_warp, params.k_batch_stride, params.v_batch_stride, params.page_block_size, n_loop_local, warp_seqq_limit, warp_seqkv_limit);
@@ -875,6 +903,13 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
         int lane_id = threadIdx.x & 63;
         if (params.softmax_lse_ptr != nullptr) {
             prefill_mla_epilogue_store_lse<WARP_M, Is_even_MN, false, Is_Interleave, ElementAccum, vec_Accum<ElementAccum>, 1>(lse, params.softmax_lse_ptr, official_lse_row_offset, kv_head, lane_id, 0, kBlockM);
+        }
+        if (params.num_splits == 1) {
+            Element* out = reinterpret_cast<Element*>(params.o_ptr) + official_accum_row_offset;
+            prefill_mla_epilogue_store_output<kHeadDimV, kBlockM, kBlockK, WARP_M, Is_even_MN,
+                Is_Interleave, false, Element, ElementAccum, 1>(
+                    out, acc_o, 0, kv_head, lane_id, kHeadDimV, kBlockM);
+            return;
         }
         float* o_ptr = reinterpret_cast<float *>(params.oaccum_ptr) + official_accum_row_offset;
         prefill_mla_epilogue_store_output_fp32<kHeadDimV, kBlockM, kBlockK, WARP_M, Is_even_MN, ElementAccum, 1>(o_ptr, acc_o, 0, kv_head, lane_id, kHeadDimV, kBlockM);
@@ -1261,7 +1296,7 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt(const Param
 #endif
 }
 
-template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_prefix, bool Is_causal, bool Is_even_MN, bool Is_even_K, bool Return_softmax, bool Is_MTP, int Layout, bool NeedIndexGuard, typename Params>
+template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_prefix, bool Is_causal, bool Is_even_MN, bool Is_even_K, bool Return_softmax, bool Is_MTP, int Layout, bool NeedIndexGuard, typename Params, bool Indexed = false>
 __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(const Params params) {
 #if defined(__gfx938__)
     using Element           = typename Kernel_traits::Element;
@@ -1314,7 +1349,7 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
             + kv_head * params.sparse_indices_head_stride;
 
         const int q_head_start_of_warp = kv_head * params.ngroups;
-        int row_offset_q_of_warp   = bidb * int64_t(params.q_batch_stride)
+        int64_t row_offset_q_of_warp   = bidb * int64_t(params.q_batch_stride)
                                    + token_of_warp * int64_t(params.q_token_stride)
                                    + q_head_start_of_warp * int64_t(params.q_head_stride);
 
@@ -1326,15 +1361,23 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
         if constexpr (!Is_FlashMLA)
             qv_ptr = prepare_for_buffer_load<kHeadDim>(reinterpret_cast<Element*>(params.qv_ptr) + 0);
         auto k_ptr = prepare_for_buffer_load<kHeadDim>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
-        auto k_ptr_buffer = tcp_cache_swizzle_func<64, Element>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
+        auto k_ptr_buffer = msa128_kv_descriptor<Indexed>(
+            reinterpret_cast<Element*>(params.k_ptr) + row_offset_k, params.k_row_stride, params.seqlen_k);
         auto k_ptr_buffer_base = k_ptr_buffer;
         auto v_ptr = prepare_for_buffer_load<kHeadDimV>(reinterpret_cast<Element*>(params.v_ptr) + row_offset_v);
-        auto v_ptr_buffer = tcp_cache_swizzle_func<64, Element>(reinterpret_cast<Element*>(params.v_ptr) + row_offset_v);
+        auto v_ptr_buffer = msa128_kv_descriptor<Indexed>(
+            reinterpret_cast<Element*>(params.v_ptr) + row_offset_v, params.v_row_stride, params.seqlen_k);
         auto index_ptr_buffer = prepare_for_buffer_load<kHeadDim, int>(reinterpret_cast<int*>(index_ptr));
 
         auto k_faker = reinterpret_cast<Element*>(params.k_ptr) + row_offset_k;
 
         int tid = threadIdx.x % 64;
+        constexpr bool Paged = msa128_page_input<Params>;
+        using Index = std::conditional_t<Paged, Msa128TileIndices, int*>;
+        Msa128Page page{};
+        if constexpr (Paged) {
+            page = msa128_lookup_page(params, index_ptr, tid, bidb, token_of_warp);
+        }
 
         vec_Accum<ElementAccum> scores_max[WARP_M / 16];
         vec_Accum<ElementAccum> scores_sum[WARP_M / 16];
@@ -1372,37 +1415,52 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
                              index_ptr, params.k_batch_stride, params.v_batch_stride, warp_seqq_limit);
         }
 
-        auto QK_GEMM_FUNC = &qk_gemm_msa128_h4bt_n32_ss_topk2048_fast<NeedIndexGuard, kHeadDim, kHeadDimV, kBlockM, kBlockN, 64, WARP_M, WARP_N, STAGES, Element, ElementAccum, Is_even_MN, Is_FlashMLA>;
-        auto PV_GEMM_FUNC_IN_MASK = &pv_gemm_msa128_h4bt_n32_ss_topk2048_fast<NeedIndexGuard, false, kHeadDim, kHeadDimV, kBlockM, kHeadDimV, kBlockN, WARP_M, kHeadDimV, STAGES, Element, ElementAccum, Is_even_MN>;
+        auto QK_GEMM_FUNC = &qk_gemm_msa128_h4bt_n32_ss_topk2048_fast<NeedIndexGuard, kHeadDim, kHeadDimV, kBlockM, kBlockN, 64, WARP_M, WARP_N, STAGES, Element, ElementAccum, Is_even_MN, Is_FlashMLA, Index, Indexed>;
+        auto PV_GEMM_FUNC_IN_MASK = &pv_gemm_msa128_h4bt_n32_ss_topk2048_fast<NeedIndexGuard, false, kHeadDim, kHeadDimV, kBlockM, kHeadDimV, kBlockN, WARP_M, kHeadDimV, STAGES, Element, ElementAccum, Is_even_MN, Index, Indexed>;
 
+        // All Q panels must be consumed before any wave reuses the LDS for KV.
+        if constexpr (Paged) flash::wait_all_warp_arrived();
         constexpr int N_ITERS_PER_PREFETCH = 256 / kBlockN;
         for (int n_block_loop = 0; n_block_loop < n_block_max; ++n_block_loop) {
-            if ((n_block_loop % N_ITERS_PER_PREFETCH) == 0) {
-                int lds_offset = __builtin_amdgcn_readfirstlane(warp_id * 256);
-                int g_offset_s = n_block_loop * kBlockN;
-                int g_offset_v = tid * 4;
-                inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
-                flash::wait_buffer_data_arrived<true>(0);
-                if constexpr (NeedIndexGuard) {
-                    int index_offset = warp_id * 256 + tid * 4;
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        int index_value = index_lds[index_offset + i];
-                        index_lds[index_offset + i] = (index_value < 0 || index_value >= params.seqlen_k) ? -1 : index_value;
+            Index index_warp;
+            int n_loop_local;
+            if constexpr (Paged) {
+                const auto tile = msa128_page_tile<kBlockN>(page, n_block_loop);
+                if (tile.count <= 0) continue;
+                const int64_t base = tile.base;
+                k_ptr_buffer_base = tcp_cache_swizzle_func<64, Element>(
+                    reinterpret_cast<Element*>(params.k_ptr) + row_offset_k + base * seqlen_k_stride);
+                v_ptr_buffer = tcp_cache_swizzle_func<64, Element>(
+                    reinterpret_cast<Element*>(params.v_ptr) + row_offset_v + base * seqlen_v_stride);
+                index_warp = {tile.count};
+                n_loop_local = 0;
+            } else {
+                if ((n_block_loop % N_ITERS_PER_PREFETCH) == 0) {
+                    int lds_offset = __builtin_amdgcn_readfirstlane(warp_id * 256);
+                    int g_offset_s = n_block_loop * kBlockN;
+                    int g_offset_v = tid * 4;
+                    inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
+                    flash::wait_buffer_data_arrived<true>(0);
+                    if constexpr (NeedIndexGuard) {
+                        int index_offset = warp_id * 256 + tid * 4;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            int index_value = index_lds[index_offset + i];
+                            index_lds[index_offset + i] = (index_value < 0 || index_value >= params.seqlen_k) ? -1 : index_value;
+                        }
+                        flash::wait_all_warp_arrived();
                     }
-                    flash::wait_all_warp_arrived();
                 }
+                n_loop_local = n_block_loop % N_ITERS_PER_PREFETCH;
+                index_warp = index_lds + warp_id * 256;
             }
-
-            int n_loop_local = n_block_loop % N_ITERS_PER_PREFETCH;
             int warp_offset_in_seqkv = n_loop_local * kBlockN;
             int warp_seqkv_limit = 0;
-            int* index_warp = index_lds + warp_id * 256;
 
             vec4_Accum<ElementAccum> s_reg[(WARP_M / 16) * (kBlockN / 32)][2];
             QK_GEMM_FUNC(q_ptr, q_ptr, k_ptr_buffer_base, k_faker, q_lds, k_lds, v_lds, q_reg, s_reg,
                          warp_id, seqlen_qv_stride, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride,
-                         index_lds, params.k_batch_stride, params.v_batch_stride, n_loop_local,
+                         index_warp, params.k_batch_stride, params.v_batch_stride, n_loop_local,
                          /*k_head_stride=*/0, /*max_seq_q_offset=*/0, /*max_seq_k_offset=*/warp_seqkv_limit);
 
             // The last QK panel has been consumed. Stage V during softmax.
@@ -1410,11 +1468,11 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
             for (int slot = 0; slot < 2; ++slot) {
                 const int idx = flash::msa128_nonneg_index(
                     index_warp[n_loop_local * kBlockN + slot * 16 + tid / 4]);
-                const int voff = tid % 4 * 4 + idx * seqlen_v_stride * int(sizeof(Element)) / 4;
                 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int off = warp_id * 1024 + slot * 512 + h * 256;
-                    inline_buffer_load_dwordx4_lds(v_lds, v_ptr_buffer, off, h * 16, voff);
+                    msa128_load_kv<Indexed>(v_lds, v_ptr_buffer, off, h * 16,
+                                             tid % 4 * 4, idx, seqlen_v_stride);
                 }
             }
 

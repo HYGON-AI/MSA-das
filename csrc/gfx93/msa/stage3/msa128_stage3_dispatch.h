@@ -18,16 +18,15 @@
 #include "gfx93/prefill/sparse/dsa_mls/legacy/include/kernel_traits.h"
 #include "gfx93/prefill/sparse/dsa_mls/legacy/include/static_switch.h"
 
+#include "gfx93/msa/stage3/msa128_page_lookup.h"
 #include "gfx93/msa/stage3/msa128_kernels_bf16.h"
 #include "gfx93/msa/stage3/msa128_fp8_kernels.h"
 
 namespace msa128::stage3 {
 
-// LDS budget shared by every MSA 128 kernel: 21 KB caps a CU at 3 resident CTAs,
-// measured faster than 4 (110.5T vs 104.8T) and 2 (92.7T).
+// The 21 KiB Prefill budget caps a CU at three resident CTAs.
+// Decode and FP8 Prefill variants set their LDS size at the launch site.
 static constexpr int kMsaSmemBytes = 21 * 1024;
-// Splitkv keeps the o-accum floats in LDS, so it needs a larger carve-out.
-static constexpr int kMsaSplitkvSmemBytes = 37 * 1024;
 
 
 template<typename T>
@@ -57,53 +56,19 @@ static inline void run_msa128_prefill_nopage_64_dispatch(Flash_fwd_mla_params_ds
     constexpr bool Is_dropout = false;
     constexpr bool IsEvenMNConst = false;
 
-    if (params.num_splits == 1) {
-        if (params.topk != 2048) {
-            throw std::runtime_error("MSA128 decode currently only supports topk == 2048");
-        }
-        BOOL_SWITCH(params.mtp > 1, Is_MTP, [&] {
-            BOOL_SWITCH(params.is_causal, Is_causal, [&] {
-                BOOL_SWITCH(params.decode_use_c_load, DecodeCLoad, [&] {
-                    const bool use_h4 = params.h_k == 4;
-                    if (use_h4) {
-                        if (params.seqlen_k < params.topk) {
-                            flash::flash_fwd_mla_decode_kernel_gfx938_msa_decode_nopage_64_h4<
-                                Kernel_traits, true, Is_dropout, false, Is_causal,
-                                IsEvenMNConst, true, false, Is_MTP, 0, true, DecodeCLoad, Flash_fwd_mla_params_dsa>
-                                <<<dimGrid, dimBlock, 21 * 1024, stream>>>(params);
-                        } else {
-                            flash::flash_fwd_mla_decode_kernel_gfx938_msa_decode_nopage_64_h4<
-                                Kernel_traits, true, Is_dropout, false, Is_causal,
-                                IsEvenMNConst, true, false, Is_MTP, 0, false, DecodeCLoad, Flash_fwd_mla_params_dsa>
-                                <<<dimGrid, dimBlock, 21 * 1024, stream>>>(params);
-                        }
-                    } else {
-                        if (params.seqlen_k < params.topk) {
-                            flash::flash_fwd_mla_decode_kernel_gfx938_msa_decode_nopage_64<
-                                Kernel_traits, true, Is_dropout, false, Is_causal,
-                                IsEvenMNConst, true, false, Is_MTP, 0, true, DecodeCLoad, Flash_fwd_mla_params_dsa>
-                                <<<dimGrid, dimBlock, 21 * 1024, stream>>>(params);
-                        } else {
-                            flash::flash_fwd_mla_decode_kernel_gfx938_msa_decode_nopage_64<
-                                Kernel_traits, true, Is_dropout, false, Is_causal,
-                                IsEvenMNConst, true, false, Is_MTP, 0, false, DecodeCLoad, Flash_fwd_mla_params_dsa>
-                                <<<dimGrid, dimBlock, 21 * 1024, stream>>>(params);
-                        }
-                    }
-                });
-            });
-        });
-    } else if (params.num_splits != 0) {
+    if (params.num_splits != 0) {
         if (params.h_k != 4) {
             throw std::runtime_error("MSA128 splitkv currently only supports 64:4 (h_k == 4)");
         }
         if (params.topk != 2048) {
             throw std::runtime_error("MSA128 decode currently only supports topk == 2048");
         }
-        if (params.num_splits != 2 && params.num_splits != 4 && params.num_splits != 8 && params.num_splits != 16 && params.num_splits != 32) {
-            throw std::runtime_error("MSA128 splitkv currently only supports num_splits in {2,4,8,16,32}");
+        if (params.num_splits != 1 && params.num_splits != 2 && params.num_splits != 4 &&
+            params.num_splits != 8 && params.num_splits != 16 && params.num_splits != 32) {
+            throw std::runtime_error("MSA128 splitkv currently only supports num_splits in {1,2,4,8,16,32}");
         }
         // Two waves own two KV heads. The pair of blocks covers all 64 Q heads.
+        // With one split they store BF16 output directly, without a combine kernel.
         dimGrid.x *= 2;
         dimBlock.x = 128;
         dimGrid.y = params.num_splits;
@@ -154,22 +119,27 @@ static inline void run_msa128_prefill_nopage_64_dispatch(Flash_fwd_mla_params_ds
                     // NeedIndexGuard only sanitizes index >= seqlen_k when the window is
                     // shorter than topk. Stage2 -1 padding on a large cache is handled in
                     // the h4 QK/PV helpers (safe C load + score mask), not by this flag.
-                    if (params.seqlen_k < params.topk) {
+                    if (params.decode_use_c_load) {
+                        flash::msa_prefill_nopage_64_h4bt_n32_ss<
+                            Kernel_traits_h4bt, true, Is_dropout, false, Is_causal,
+                            IsEvenMNConst, true, false, Is_MTP, 0, false, Flash_fwd_mla_params_dsa, true>
+                            <<<dimGrid_bt, dimBlock, kMsaSmemBytes, stream>>>(params);
+                    } else if (params.seqlen_k < params.topk) {
                         flash::msa_prefill_nopage_64_h4bt_n32_ss<
                             Kernel_traits_h4bt, true, Is_dropout, false, Is_causal,
                             IsEvenMNConst, true, false, Is_MTP, 0, true, Flash_fwd_mla_params_dsa>
-                            <<<dimGrid_bt, dimBlock, 21 * 1024, stream>>>(params);
+                            <<<dimGrid_bt, dimBlock, kMsaSmemBytes, stream>>>(params);
                     } else {
                         flash::msa_prefill_nopage_64_h4bt_n32_ss<
                             Kernel_traits_h4bt, true, Is_dropout, false, Is_causal,
                             IsEvenMNConst, true, false, Is_MTP, 0, false, Flash_fwd_mla_params_dsa>
-                            <<<dimGrid_bt, dimBlock, 21 * 1024, stream>>>(params);
+                            <<<dimGrid_bt, dimBlock, kMsaSmemBytes, stream>>>(params);
                     }
                 } else {
                     flash::flash_fwd_mla_decode_kernel_gfx938_msa_prefill_topk2048_fast_nopage_64<
                         Kernel_traits, true, Is_dropout, false, Is_causal,
                         IsEvenMNConst, true, false, Is_MTP, 0, true, Flash_fwd_mla_params_dsa>
-                        <<<dimGrid, dimBlock, 21 * 1024, stream>>>(params);
+                        <<<dimGrid, dimBlock, kMsaSmemBytes, stream>>>(params);
                 }
             });
         });
@@ -267,19 +237,19 @@ static inline void run_msa128_fp8_prefill_64x4_dispatch(Flash_fwd_mla_params_dsa
                 flash::msa_prefill_nopage_64_h4bt_n32_fp8<
                     Kernel_traits_h4bt, true, Is_dropout, false, Is_causal,
                     IsEvenMNConst, true, false, Is_MTP, 0, true, Flash_fwd_mla_params_dsa>
-                    <<<dimGrid_bt, dimBlock, 21 * 1024, stream>>>(params);
+                    <<<dimGrid_bt, dimBlock, kMsaSmemBytes, stream>>>(params);
             } else {
                 flash::msa_prefill_nopage_64_h4bt_n32_fp8<
                     Kernel_traits_h4bt, true, Is_dropout, false, Is_causal,
                     IsEvenMNConst, true, false, Is_MTP, 0, false, Flash_fwd_mla_params_dsa>
-                    <<<dimGrid_bt, dimBlock, 21 * 1024, stream>>>(params);
+                    <<<dimGrid_bt, dimBlock, kMsaSmemBytes, stream>>>(params);
             }
         });
     });
 }
 
-template<typename T>
-static inline void run_msa128_fp8_decode_64x4_dispatch(Flash_fwd_mla_params_dsa& params, hipStream_t stream) {
+template<typename T, typename Params>
+static inline void run_msa128_fp8_decode_64x4_dispatch(Params& params, hipStream_t stream) {
     if (params.h_k != 4) {
         throw std::runtime_error("MSA128 FP8 decode only supports 64:4 (h_k == 4)");
     }
@@ -341,15 +311,15 @@ static inline void run_msa128_fp8_decode_64x4_dispatch(Flash_fwd_mla_params_dsa&
                     // 16KB is exactly the kv_lds K/V staging region (2 stages
                     // x 4 warps x 2KB); index metadata is register-resident.
                     const dim3 grid = FourTokenCta ? dimGrid_bt : dimGrid;
-                    if (params.seqlen_k < params.topk) {
+                    if (!flash::msa128_page_input<Params> && params.seqlen_k < params.topk) {
                         flash::msa_decode_nopage_64_h4_fp8<
                             Kernel_traits, true, Is_dropout, false, Is_causal,
-                            IsEvenMNConst, true, false, Is_MTP, 0, true, FourTokenCta, Flash_fwd_mla_params_dsa>
+                            IsEvenMNConst, true, false, Is_MTP, 0, true, FourTokenCta, Params>
                             <<<grid, dimBlock, 16 * 1024, stream>>>(params);
                     } else {
                         flash::msa_decode_nopage_64_h4_fp8<
                             Kernel_traits, true, Is_dropout, false, Is_causal,
-                            IsEvenMNConst, true, false, Is_MTP, 0, false, FourTokenCta, Flash_fwd_mla_params_dsa>
+                            IsEvenMNConst, true, false, Is_MTP, 0, false, FourTokenCta, Params>
                             <<<grid, dimBlock, 16 * 1024, stream>>>(params);
                     }
                 } else {
@@ -360,21 +330,48 @@ static inline void run_msa128_fp8_decode_64x4_dispatch(Flash_fwd_mla_params_dsa&
                         dimBlock.x = 128;
                     }
                     const dim3 grid = FourTokenCta ? dimGrid_split_bt : dimGrid;
-                    if (params.seqlen_k < params.topk) {
+                    if (!flash::msa128_page_input<Params> && params.seqlen_k < params.topk) {
                         flash::msa_decode_nopage_64_h4_splitkv_fp8<
                             Kernel_traits, true, Is_dropout, false, Is_causal,
-                            IsEvenMNConst, true, false, Is_MTP, 0, true, FourTokenCta, Flash_fwd_mla_params_dsa>
+                            IsEvenMNConst, true, false, Is_MTP, 0, true, FourTokenCta, Params>
                             <<<grid, dimBlock, (dimBlock.x == 128 ? 12 : 16) * 1024, stream>>>(params);
                     } else {
                         flash::msa_decode_nopage_64_h4_splitkv_fp8<
                             Kernel_traits, true, Is_dropout, false, Is_causal,
-                            IsEvenMNConst, true, false, Is_MTP, 0, false, FourTokenCta, Flash_fwd_mla_params_dsa>
+                            IsEvenMNConst, true, false, Is_MTP, 0, false, FourTokenCta, Params>
                             <<<grid, dimBlock, (dimBlock.x == 128 ? 12 : 16) * 1024, stream>>>(params);
                     }
                 }
             });
         });
     });
+}
+
+template<typename T>
+static inline void run_msa128_pages(const Flash_fwd_mla_params_dsa& params,
+                                    PageMap pages, hipStream_t stream) {
+    using P = flash::Msa128PageParams;
+    P p{params, pages};
+    using Prefill = Flash_fwd_kernel_traits<128, 128, 64, 128, 32, 16, 64, 2, false, false, T, T>;
+    if (p.num_splits == 0) {
+        dim3 grid((p.max_seqlen + 3) / 4, 4);
+        if (p.is_e4m3) {
+            flash::msa_prefill_nopage_64_h4bt_n32_fp8_v2<Prefill, false, false, 2, P>
+                <<<grid, 256, (p.seqlen_k >= 65536 ? 16 : 21) * 1024, stream>>>(p);
+        } else {
+            flash::msa_prefill_nopage_64_h4bt_n32_ss<
+                Prefill, true, false, false, false, false, true, false, false, 0, false, P>
+                <<<grid, 256, kMsaSmemBytes, stream>>>(p);
+        }
+    } else if (p.is_e4m3) {
+        run_msa128_fp8_decode_64x4_dispatch<T>(p, stream);
+    } else {
+        using Decode = Flash_fwd_kernel_traits<128, 128, 64, 64, 32, 16, 64, 2, false, false, T, T>;
+        dim3 grid(2 * p.max_seqlen, p.num_splits, p.b);
+        flash::flash_fwd_mla_decode_kernel_gfx938_msa_decode_nopage_64_h4_splitkv<
+            Decode, true, false, false, false, false, true, false, false, 0, false, false, P>
+            <<<grid, 128, 16 * 1024, stream>>>(p);
+    }
 }
 
 }  // namespace msa128::stage3

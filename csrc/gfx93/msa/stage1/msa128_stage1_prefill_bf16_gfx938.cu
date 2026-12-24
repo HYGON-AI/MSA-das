@@ -4,7 +4,7 @@
 
 #include <hip/hip_runtime.h>
 
-#include "msa128_stage1_common.cuh"
+#include "msa128_stage1_fixed.cuh"
 #include "msa128_stage1_launch.h"
 
 namespace {
@@ -29,7 +29,7 @@ namespace {
 
 #if defined(__gfx938__)
 
-template <int tBlockM, int tChunk>
+template <int tBlockM, int tChunk, bool Fixed = false>
 __global__ void __launch_bounds__(kNumThreads, 4)
 msa128_stage1_page_max_v10(
     scalar_t* A_data,
@@ -44,7 +44,7 @@ msa128_stage1_page_max_v10(
     const int num_kv_heads,
     const int contig_k_row_stride,
     const int total_q,
-    const int max_k_tiles) {
+    const int max_k_tiles, Msa128FixedPlan plan = {}) {
     constexpr int kRowsPerWarp = tBlockM / kWarps;
     constexpr int kTilesM = kRowsPerWarp / kMmaM;
     constexpr int kTilesN = tChunk / kMmaN;
@@ -54,35 +54,22 @@ msa128_stage1_page_max_v10(
 
     __shared__ __align__(16) scalar_t k_smem[kV5NumPanels * kV5PanelElems];
 
-    const int gid = static_cast<int>(blockIdx.x);
-    const int hkv = static_cast<int>(blockIdx.z);
-    if (hkv >= num_kv_heads) return;
-    const int total_work = work_prefix[B];
-    if (gid >= total_work) return;
-
-    const int b = find_batch(work_prefix, B, gid);
-    const int* r = meta + b * kMetaStride;
-    const int q_off = r[kMetaQOff];
-    const int q_len = r[kMetaQLen];
-    const int k_off = r[kMetaKOff];
-    const int kv_len = r[kMetaKvLen];
-    const int page_off = r[kMetaPageOff];
-    const int n_q_tiles = r[kMetaNQTiles];
-    const int qo_off = r[kMetaQoOff];
-    const int local = gid - work_prefix[b];
-    const int page_group = n_q_tiles > 0 ? local / n_q_tiles : 0;
-    const int q_tile = n_q_tiles > 0 ? local % n_q_tiles : 0;
+    const int hkv = Fixed ? 0 : int(blockIdx.z);
+    if constexpr (!Fixed) {
+        if (hkv >= num_kv_heads || int(blockIdx.x) >= work_prefix[B]) return;
+    }
+    const auto [q_off, q_len, k_off, kv_len, page_off, qo_off, page_group, q_tile,
+                pages_per_group] = msa128_work<Fixed ? -1 : 0>(meta, work_prefix, B, plan);
 
     const int tid = threadIdx.x;
     const int warp_idx = __builtin_amdgcn_readfirstlane(tid / kWarpSize);
     const int lane = tid % kWarpSize;
-    const int qhead_per_kv = num_heads / num_kv_heads;
+    const int qhead_per_kv = Fixed ? 4 : num_heads / num_kv_heads;
     const int tokens_per_cta = tBlockM / qhead_per_kv;
     const int q_row0 = q_tile * tokens_per_cta;
     if (q_row0 >= q_len) return;
 
     const int n_pages = (kv_len + kPageSize - 1) / kPageSize;
-    const int pages_per_group = r[kMetaPagesPerGroup];
     const int page_begin = page_group * pages_per_group;
     int page_end = page_begin + pages_per_group;
     if (page_end > n_pages) page_end = n_pages;
@@ -98,8 +85,9 @@ msa128_stage1_page_max_v10(
         const int q_local = q_row0 + row / qhead_per_kv;
         uint32_t ke = 0;
         if (q_local < q_len) {
-            if (KE != nullptr) {
+            if (Fixed || KE != nullptr) {
                 ke = KE[q_off + q_local];
+                if constexpr (Fixed) ke = max(0, static_cast<int>(ke));
             } else {
                 const int end = q_local + qo_off + 1;
                 ke = static_cast<uint32_t>(end < kv_len ? (end > 0 ? end : 0) : kv_len);
@@ -130,7 +118,7 @@ msa128_stage1_page_max_v10(
         page_end = min(page_end, (cta_hi + kPageSize - 1) / kPageSize);
     }
 
-    const bool is_paged = page_ids != nullptr;
+    const bool is_paged = Fixed || page_ids != nullptr;
     const int q_stride = kHeadDim * num_heads;
     const int k_lds_base = static_cast<int>(reinterpret_cast<size_t>(k_smem));
 
@@ -166,6 +154,9 @@ msa128_stage1_page_max_v10(
         int row_stride;
         int row_off;
         if (is_paged) {
+            if constexpr (Fixed) {
+                if (static_cast<unsigned>(phys) >= static_cast<unsigned>(plan.physical_pages)) phys = 0;
+            }
             head0 = B_data + (static_cast<int64_t>(phys) * num_kv_heads + hkv) * kPageSize * kHeadDim;
             row_stride = kHeadDim;
             row_off = 0;
@@ -297,8 +288,10 @@ msa128_stage1_page_max_v10(
                 const int q_row = q_row0 + row / qhead_per_kv;
                 if (q_row < q_len) {
                     const int hq = hkv * qhead_per_kv + row % qhead_per_kv;
-                    D_data[(static_cast<int64_t>(hq) * max_k_tiles + page_local) * total_q +
-                           q_off + q_row] = mx;
+                    const bool valid = !Fixed || static_cast<unsigned>(phys) <
+                                                  static_cast<unsigned>(plan.physical_pages);
+                    D_data[msa128_score_offset<Fixed>(hq, q_off + q_row, page_local,
+                                                   max_k_tiles, total_q, plan)] = valid ? mx : ninf;
                 }
             }
         }
@@ -308,11 +301,11 @@ msa128_stage1_page_max_v10(
 
 #else  // !__gfx938__
 
-template <int tBlockM, int tChunk>
+template <int tBlockM, int tChunk, bool Fixed = false>
 __global__ void __launch_bounds__(kNumThreads, 4)
 msa128_stage1_page_max_v10(
     scalar_t*, scalar_t*, float*, const uint32_t*, const int*, const int*, const int*,
-    const int, const int, const int, const int, const int, const int) {}
+    const int, const int, const int, const int, const int, const int, Msa128FixedPlan = {}) {}
 
 #endif  // __gfx938__
 
@@ -779,4 +772,13 @@ void launch_msa128_stage1_prefill_bf16_gfx938(
                                 Hkv, contig_k_row_stride, total_q, max_k_tiles, block_m, batch_pair,
                                 stream);
     }
+}
+
+void launch_msa128_select_prefill_bf16(const Msa128SelectParams& p, hipStream_t stream) {
+    const dim3 grid = p.grid(kPrefillBlockM / 4);
+    msa128_stage1_page_max_v10<kPrefillBlockM, kV5Chunk, true>
+        <<<grid, kNumThreads, 0, stream>>>(
+            static_cast<uint16_t*>(p.q), static_cast<uint16_t*>(p.k), p.scores,
+            reinterpret_cast<const uint32_t*>(p.ends), p.ids, nullptr, nullptr,
+            p.batch, 4, 1, 128, p.batch * p.q_len, p.padded, p.plan);
 }

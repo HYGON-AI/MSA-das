@@ -15,7 +15,7 @@
 
 #include <torch/extension.h>
 
-#include "msa128_stage1_common.cuh"
+#include "msa128_stage1_fixed.cuh"
 #include "msa128_stage1_launch.h"
 
 #include "intrinsic_mls_ds_b8.h"
@@ -30,17 +30,18 @@ constexpr uint32_t kKRearrangeBit = 0x40000u;
 
 constexpr int kDecodeFp8TilesM = kFp8DecodeBlockM / kMmaM;
 
+template<int TilesM>
 __device__ __forceinline__ void compute_decode_group(
-    const union_vec16_fp8 (&q_reg)[kDecodeFp8TilesM][2],
+    const union_vec16_fp8 (&q_reg)[TilesM][2],
     const union_vec16_fp8 (&k_regs)[2][2],
-    float (&head_max)[kDecodeFp8TilesM],
-    const uint32_t (&bnd_reg)[kDecodeFp8TilesM],
+    float (&head_max)[TilesM],
+    const uint32_t (&bnd_reg)[TilesM],
     int col0, int kv_len, int lane) {
-    vec4_fp32 C[2][kDecodeFp8TilesM];
+    vec4_fp32 C[2][TilesM];
     #pragma unroll
     for (int n = 0; n < 2; ++n) {
         #pragma unroll
-        for (int m = 0; m < kDecodeFp8TilesM; ++m) {
+        for (int m = 0; m < TilesM; ++m) {
             C[n][m] = {0.0f, 0.0f, 0.0f, 0.0f};
         }
     }
@@ -51,7 +52,7 @@ __device__ __forceinline__ void compute_decode_group(
             #pragma unroll
             for (int n = 0; n < 2; ++n) {
                 #pragma unroll
-                for (int m = 0; m < kDecodeFp8TilesM; ++m) {
+                for (int m = 0; m < TilesM; ++m) {
                     C[n][m] = mmac_4interleave_b8<int8_t, float>(
                         q_reg[m][h].i8x8[kk], k_regs[h][n].i8x8[kk], C[n][m]);
                 }
@@ -62,7 +63,7 @@ __device__ __forceinline__ void compute_decode_group(
     // Full-visible group: plain fmax. Fully masked: skip. Edge (page tail / causal): per column.
     const int col_lane = col0 + ((lane >> 4) << 3);
     #pragma unroll
-    for (int m = 0; m < kDecodeFp8TilesM; ++m) {
+    for (int m = 0; m < TilesM; ++m) {
         const uint32_t bnd = bnd_reg[m];
         const uint32_t lim =
             bnd < static_cast<uint32_t>(kv_len) ? bnd : static_cast<uint32_t>(kv_len);
@@ -89,36 +90,29 @@ __device__ __forceinline__ void compute_decode_group(
     }
 }
 
+template<int FixedQ = 0>
 __global__ void __launch_bounds__(kNumThreads, 2)
 msa128_stage1_page_max_decode_fp8(
     const uint8_t* A_data, const uint8_t* B_data, float* D_data,
     const uint32_t* KE, const int* page_ids, const int* meta, const int* work_prefix,
     const float* q_scale_ptr, const float* k_scale_ptr,
     const int B, const int num_heads, const int num_kv_heads,
-    const int contig_k_row_stride, const int total_q, const int max_k_tiles) {
-    constexpr int TilesM = kDecodeFp8TilesM;
+    const int contig_k_row_stride, const int total_q, const int max_k_tiles, Msa128FixedPlan plan = {}) {
+    // Q1 has only four index heads. One 16-row MMAC tile covers them all.
+    constexpr int TilesM = FixedQ == 1 ? 1 : kDecodeFp8TilesM;
     constexpr int WaveBytes = 2 * kSlotBytes;
-    static_assert(TilesM == 2 && WaveBytes == 4096);
+    static_assert(WaveBytes == 4096);
     __shared__ __align__(16) int8_t smem[kWarps * WaveBytes];
 
-    const int gid = static_cast<int>(blockIdx.x);
-    const int hkv = static_cast<int>(blockIdx.z);
-    if (hkv >= num_kv_heads || gid >= work_prefix[B]) return;
-    const int b = find_batch(work_prefix, B, gid);
-    const int* r = meta + b * kMetaStride;
-    const int q_off = r[kMetaQOff];
-    const int q_len = r[kMetaQLen];
-    const int k_off = r[kMetaKOff];
-    const int kv_len = r[kMetaKvLen];
-    const int page_off = r[kMetaPageOff];
-    const int n_q_tiles = r[kMetaNQTiles];
-    const int qo_off = r[kMetaQoOff];
-    const int local = gid - work_prefix[b];
-    const int page_group = local / n_q_tiles;
-    const int q_tile = local % n_q_tiles;
+    const int hkv = FixedQ ? 0 : int(blockIdx.z);
+    if constexpr (!FixedQ) {
+        if (hkv >= num_kv_heads || int(blockIdx.x) >= work_prefix[B]) return;
+    }
+    const auto [q_off, q_len, k_off, kv_len, page_off, qo_off, page_group, q_tile,
+                pages_per_group] = msa128_work<FixedQ>(meta, work_prefix, B, plan);
     const int warp_idx = __builtin_amdgcn_readfirstlane(threadIdx.x / kWarpSize);
     const int lane = threadIdx.x % kWarpSize;
-    const int qph = num_heads / num_kv_heads;  // 4 head
+    const int qph = FixedQ ? 4 : num_heads / num_kv_heads;  // 4 head
     const int tokens_per_cta = kFp8DecodeBlockM / qph;  // 8 token
     const int q_row0 = q_tile * tokens_per_cta;
     if (q_row0 >= q_len) return;
@@ -134,8 +128,9 @@ msa128_stage1_page_max_decode_fp8(
         uint32_t boundary = 0;
         if (token < tile_q_count) {
             const int q_local = q_row0 + token;
-            if (KE != nullptr) {
+            if (FixedQ || KE != nullptr) {
                 boundary = KE[q_off + q_local];
+                if constexpr (FixedQ) boundary = max(0, static_cast<int>(boundary));
             } else {
                 const int end = q_local + qo_off + 1;
                 boundary = static_cast<uint32_t>(end < kv_len ? (end > 0 ? end : 0) : kv_len);
@@ -152,10 +147,12 @@ msa128_stage1_page_max_decode_fp8(
     }
     const int max_ke = static_cast<int>(max_boundary);
     const int visible_pages = (max_ke + kPageSize - 1) / kPageSize;
-    const int pages_per_group = r[kMetaPagesPerGroup];
-    const int page_begin = page_group * pages_per_group;
-    const int page_limit = page_begin + pages_per_group;
-    const int page_end = page_limit < visible_pages ? page_limit : visible_pages;
+    // Distribute the visible prefix over all CTAs even when a captured
+    // page table is much wider than the sequence currently being decoded.
+    const bool distribute = FixedQ && visible_pages < plan.width && pages_per_group > kWarps;
+    const int page_begin = page_group * (distribute ? kWarps : pages_per_group);
+    const int page_end = distribute ? visible_pages : min(page_begin + pages_per_group, visible_pages);
+    const int page_step = distribute ? int(gridDim.y) * kWarps : kWarps;
     if (page_begin >= page_end) return;
 
     const int wave_off = __builtin_amdgcn_readfirstlane(warp_idx * WaveBytes);
@@ -185,13 +182,19 @@ msa128_stage1_page_max_decode_fp8(
     }
 
     const float scale = q_scale_ptr[0] * k_scale_ptr[0];
-    for (int page = page_begin + warp_idx; page < page_end; page += kWarps) {
+    for (int page = page_begin + warp_idx; page < page_end; page += page_step) {
         const int page_base = page * kPageSize;
-        const int page_valid = kv_len - page_base < kPageSize ? kv_len - page_base : kPageSize;
+        const int page_valid = FixedQ ? kPageSize : min(kv_len - page_base, kPageSize);
         const uint8_t* page_ptr;
         int row_stride;
-        if (page_ids != nullptr) {
+        if (FixedQ || page_ids != nullptr) {
             const int phys = page_ids[page_off + page];
+            if constexpr (FixedQ) {
+                if (static_cast<unsigned>(phys) >= static_cast<unsigned>(plan.physical_pages)) {
+                    msa128_mask_page<FixedQ>(D_data, total_q, max_k_tiles, q_off, page, plan);
+                    continue;
+                }
+            }
             page_ptr = B_data + (static_cast<int64_t>(phys) * num_kv_heads + hkv) *
                                    kPageSize * kHeadDim;
             row_stride = kHeadDim;
@@ -243,8 +246,8 @@ msa128_stage1_page_max_decode_fp8(
             if (lane < kMmaM && token < tile_q_count) {
                 const int hq = hkv * qph + row % qph;
                 if (mx != -std::numeric_limits<float>::infinity()) mx *= scale;
-                D_data[(static_cast<int64_t>(hq) * max_k_tiles + page) * total_q +
-                       q_off + q_row0 + token] = mx;
+                D_data[msa128_score_offset<FixedQ>(hq, q_off + q_row0 + token, page,
+                                                  max_k_tiles, total_q, plan)] = mx;
             }
         }
     }
@@ -252,11 +255,12 @@ msa128_stage1_page_max_decode_fp8(
 
 #else  // !__gfx938__: stub so the fatbinary links; the host never launches fp8 elsewhere.
 
+template<int FixedQ = 0>
 __global__ void __launch_bounds__(kNumThreads, 2)
 msa128_stage1_page_max_decode_fp8(
     const uint8_t*, const uint8_t*, float*, const uint32_t*, const int*, const int*,
     const int*, const float*, const float*, const int, const int, const int, const int,
-    const int, const int) {}
+    const int, const int, Msa128FixedPlan = {}) {}
 
 #endif  // __gfx938__
 
@@ -283,7 +287,21 @@ void launch_msa128_stage1_decode_fp8_gfx938(
     if (total_work <= 0 || total_q <= 0) return;
     const dim3 grid(static_cast<unsigned>(total_work), 1, static_cast<unsigned>(Hkv));
     const dim3 block(kNumThreads);
-    msa128_stage1_page_max_decode_fp8<<<grid, block, 0, stream>>>(
+    msa128_stage1_page_max_decode_fp8<><<<grid, block, 0, stream>>>(
         q_ptr, k_ptr, d_ptr, ke_ptr, page_ids, meta, work_prefix, q_scale, k_scale, B, Hq,
         Hkv, contig_k_row_stride, total_q, max_k_tiles);
+}
+
+void launch_msa128_select_fp8(const Msa128SelectParams& p, hipStream_t stream) {
+    const dim3 grid = p.grid(8);
+    auto run = [&](auto qsize) {
+        constexpr int Q = decltype(qsize)::value;
+        msa128_stage1_page_max_decode_fp8<Q>
+            <<<grid, kNumThreads, 0, stream>>>(
+                static_cast<const uint8_t*>(p.q), static_cast<const uint8_t*>(p.k), p.scores,
+                reinterpret_cast<const uint32_t*>(p.ends), p.ids, nullptr, nullptr,
+                p.q_scale, p.k_scale, p.batch, 4, 1, 128, p.batch * Q, p.padded, p.plan);
+    };
+    if (p.q_len == 1) run(std::integral_constant<int, 1>{});
+    else run(std::integral_constant<int, 8>{});
 }

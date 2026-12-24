@@ -1,18 +1,8 @@
 """MSA (MiniMax Sparse Attention) 128/128 Python surface.
 
-Everything MSA-specific lives here so the pass can be lifted out or dropped in
-without touching the DSA / dense code paths:
-
-    Stage1  msa128_stage1_page_max      per-page max(q . k)
-    Stage2  msa128_stage2_topk_select   pick 16 KV pages per query
-    Expand  msa128_expand_block_indexes pages -> token indices (2048)
-    Stage3  flash_mla_sparse_fwd / flash_mla_with_kvcache: unchanged entry
-            points. They call this module only when the shape is MSA 128/128;
-            every other shape keeps the DSA path byte for byte.
-
-The kernel formula never changes: MSA addressing (block -> token, causal /
-seqused_k mask, page_table remap) is resolved here, then the existing
-token-level sparse kernels run unmodified.
+Stage1 scores KV pages and Stage2 selects 16 logical page IDs per query head.
+Fixed-length batches can run both with msa128_select_pages. Stage3 accepts the
+IDs with k_end and a page map, or token indices from msa128_expand_block_indexes.
 """
 
 from typing import Optional, Tuple
@@ -173,6 +163,43 @@ def msa128_stage1_page_max(
     )
 
 
+def msa128_select_pages(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    page_table: torch.Tensor,
+    k_end: torch.Tensor,
+    *,
+    num_valid_pages: Optional[int] = None,
+    force_begin_blocks: int = 0,
+    force_end_blocks: int = 0,
+    q_scale: Optional[torch.Tensor] = None,
+    k_scale: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Select Top16 pages on gfx938 for a fixed number of queries per request.
+
+    Index Q is [B, Q, 4, 128] and index K is [physical_pages, 1, 128, 128].
+    Both are contiguous BF16 or FP8 E4M3FN. FP8 needs FP32 device scales.
+    Q=1 uses Decode, Q=8 uses Verify8, other lengths use Prefill.
+
+    page_table[B, capacity] maps logical pages to physical pages. k_end[B*Q]
+    holds the exclusive visible token count in each request. Both tensors are
+    int32 on the same GPU and may be updated in place between graph replays.
+    The table width sets the score capacity, rounded up to 128 pages for ties.
+    num_valid_pages defaults to the table width and sets the forced suffix
+    and final ID cutoff, as in msa128_stage2_topk_select. The suffix is shared
+    by the batch. Pass the same k_end to Stage3 to mask selected padding pages.
+
+    Returns int32 [B*Q, 4, 16] logical page IDs in ascending order with -1
+    padding. Use the separate stage APIs for variable query counts or scores.
+    """
+    return msa_cuda.msa128_select_pages(
+        q, k, page_table, k_end,
+        num_valid_pages=-1 if num_valid_pages is None else int(num_valid_pages),
+        force_begin_blocks=force_begin_blocks, force_end_blocks=force_end_blocks,
+        q_scale=q_scale, k_scale=k_scale,
+    )
+
+
 def msa128_stage2_topk_select(
     max_score: torch.Tensor,
     topk: int = 16,
@@ -254,8 +281,8 @@ def msa128_expand_block_indexes(
 ) -> torch.Tensor:
     """MSA page indexes → DSA token indexes (gfx938 GPU kernel).
 
-    Stage3 still takes ``indices[..., 2048]``. This op does expand, causal /
-    seqused_k mask, page_table remap, and ``physical_page * 128 + offset``.
+    Use this for consumers that require token indices. For direct Stage3
+    attention pass the original page IDs, k_end and page table instead.
     """
     if kv_block_indexes.dtype != torch.int32:
         raise TypeError(

@@ -28,7 +28,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("q_scale") = pybind11::none(),
         pybind11::arg("k_scale") = pybind11::none(),
         pybind11::arg("v_scale") = pybind11::none(),
-        pybind11::arg("p_scale") = pybind11::none()
+        pybind11::arg("p_scale") = pybind11::none(),
+        pybind11::arg("k_end") = pybind11::none(),
+        pybind11::arg("page_table") = pybind11::none(),
+        pybind11::arg("kv_page_indptr") = pybind11::none()
     );
     m.def(
         "sparse_prefill_fwd",
@@ -45,7 +48,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("q_scale") = pybind11::none(),
         pybind11::arg("k_scale") = pybind11::none(),
         pybind11::arg("v_scale") = pybind11::none(),
-        pybind11::arg("p_scale") = pybind11::none()
+        pybind11::arg("p_scale") = pybind11::none(),
+        pybind11::arg("k_end") = pybind11::none(),
+        pybind11::arg("page_table") = pybind11::none(),
+        pybind11::arg("kv_page_indptr") = pybind11::none(),
+        pybind11::arg("cu_seqlens_q") = pybind11::none()
     );
 
     // MSA 128 pass: Stage1 / Stage2 / Expand. Stage3 rides on
@@ -70,6 +77,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("is_prefill") = true,
         pybind11::arg("is_decode") = false,
         pybind11::arg("is_verify") = false
+    );
+    m.def(
+        "msa128_select_pages", &msa128_select_pages,
+        pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("page_table"),
+        pybind11::arg("k_end"), pybind11::kw_only(),
+        pybind11::arg("num_valid_pages") = -1, pybind11::arg("force_begin_blocks") = 0,
+        pybind11::arg("force_end_blocks") = 0,
+        pybind11::arg("q_scale") = std::nullopt, pybind11::arg("k_scale") = std::nullopt
     );
     m.def("msa128_stage1_fp8_profile", &msa128_stage1_fp8_profile, pybind11::arg("reset") = true);
     m.def(
