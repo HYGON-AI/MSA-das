@@ -18,6 +18,8 @@ MSA = [
     "test_msa128_sparse_decoding.py",
     "test_msa128_splitkv.py",
     "test_msa_prefill_chunked.py",
+    "test_msa128_paged_prefill.py",
+    "test_msa128_verify.py",
     "test_msa128_fp8_prefill.py",
     "test_msa128_fp8_decode.py",
     "test_msa128_fp8_prefill_graph.py",
