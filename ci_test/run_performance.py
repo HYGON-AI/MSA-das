@@ -14,12 +14,12 @@ MSA = [
     "test_msa128_fp8_decode.py",
 ]
 MSA2 = [
-    "benchmark_msa2_stage1_fp8.py --suite framework --scale-dim 128 --csv stage1.csv",
+    "benchmark_msa2_stage1_fp8.py --suite framework --csv stage1.csv",
     "benchmark_msa2_stage2.py --phase prefill --batch 1 --q-len 1024 --kv-tokens 16384 "
-    "--scale-dim 128 --include-score --csv stage2_prefill.csv",
+    "--include-score --csv stage2_prefill.csv",
     "benchmark_msa2_stage2.py --phase decode --batch 4 --q-len 1 --kv-tokens 16384 "
-    "--scale-dim 128 --include-score --csv stage2_decode.csv",
-    "benchmark_msa2_stage3_fp8.py --phase both --indices stage2 --scale-dim 128 --splits 0 --csv stage3.csv",
+    "--include-score --csv stage2_decode.csv",
+    "benchmark_msa2_stage3_fp8.py --phase both --indices stage2 --splits 0 --csv stage3.csv",
 ]
 
 if __name__ == "__main__":

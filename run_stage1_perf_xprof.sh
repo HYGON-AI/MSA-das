@@ -5,9 +5,8 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 usage() {
-    echo "Usage: $0 [prefill|decode|compress|kernel_name] [B] [S_Q] [S_K] [128|512]"
+    echo "Usage: $0 [prefill|decode|compress|kernel_name] [B] [S_Q] [S_K]"
     echo "Defaults: prefill 1 1024 9216, decode 4 1 8192, compress 1 2048 2048"
-    echo "Scale group size defaults to 128. Pass 512 for one scale per block."
     echo "For compress, S_Q is the number of new K tokens per request."
 }
 
@@ -21,8 +20,7 @@ esac
 batch=${2:-${shape[0]}}
 sq=${3:-${shape[1]}}
 sk=${4:-${shape[2]}}
-scale_dim=${5:-128}
-if (( $# > 5 )) || [[ $scale_dim != 128 && $scale_dim != 512 ]]; then
+if (( $# > 4 )); then
     usage >&2
     exit 2
 fi
@@ -53,17 +51,17 @@ if [[ $phase == prefill ]]; then
 elif [[ $phase == compress ]]; then
     label="msa2_${kernel}_b${batch}_new${sq}_kv${sk}"
 fi
-label+="_d${scale_dim}"
+label+="_d128"
 out=${XPROF_OUT_DIR:-out/stage1}
 mkdir -p -- "$out"
 # Isolate the profiler's PID-named file from concurrent and earlier captures.
 run_dir=$(mktemp -d "$out/.capture.XXXXXX")
 trap 'rmdir -- "$run_dir" 2>/dev/null || true' EXIT
-echo "Profiling $kernel D$scale_dim B=$batch Q=$sq KV=$sk"
+echo "Profiling $kernel D128 B=$batch Q=$sq KV=$sk"
 "$xprof" --sections speed_of_light,memory_workload,memory_chart,occupancy,instruction_statistics,compute_workload,wave_state,cache_counter,umc_statistics,utcl2_statistics \
     --output-dir "$run_dir" --enable-sqtt --target-se 1 --target-cu 1 \
     --kernels "$kernel" \
-    python tests/msa2_test/938/profile_msa2_stage1_fp8.py --phase "$phase" --b "$batch" --s_q "$sq" --s_k "$sk" --scale-dim "$scale_dim"
+    python tests/msa2_test/938/profile_msa2_stage1_fp8.py --phase "$phase" --b "$batch" --s_q "$sq" --s_k "$sk"
 
 shopt -s nullglob
 reports=("$run_dir"/*.perf)

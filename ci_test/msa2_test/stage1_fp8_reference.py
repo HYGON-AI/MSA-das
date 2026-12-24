@@ -33,7 +33,7 @@ def offsets(lengths, device):
     return device_int(list(itertools.accumulate(lengths, initial=0)), device)
 
 
-def page_caches(lengths, device, generator, scale_dim=128):
+def page_caches(lengths, device, generator):
     width = max(1, (max(lengths) + PAGE - 1) // PAGE)
     physical = width * len(lengths)
     pages = torch.randperm(physical, generator=generator).reshape(-1, width).int()
@@ -41,7 +41,7 @@ def page_caches(lengths, device, generator, scale_dim=128):
         pages[request, (length + PAGE - 1) // PAGE :] = -1
     # Unwritten future blocks have no usable values.
     cache = torch.full((physical, 32, DIM), torch.nan).to(FP8).to(device)
-    scales = torch.full((physical, 32 * DIM // scale_dim), torch.nan, device=device)
+    scales = torch.full((physical, 32), torch.nan, device=device)
     tail = torch.full((len(lengths), BLOCK, DIM), torch.nan, device=device, dtype=BF16)
     return pages, cache, scales, tail
 
@@ -58,11 +58,11 @@ def pooled_centers(raw, probe):
     return (logits.softmax(dim=-1).unsqueeze(-1) * groups).sum(dim=1).to(BF16)
 
 
-def quantize(centers, scale_dim=128):
-    x = centers.float().reshape(-1, scale_dim)
+def quantize(centers):
+    x = centers.float()
     amax = x.abs().amax(dim=-1, keepdim=True)
     scales = torch.where(amax == 0, 1.0, (amax / 448.0).clamp_min(2.0**-126))
-    return (x / scales).clamp(-448, 448).to(FP8).reshape(-1, DIM), scales.squeeze(-1)
+    return (x / scales).clamp(-448, 448).to(FP8), scales.squeeze(-1)
 
 
 def check_cache(raw_by_request, probe, pages, cache, scales, tail, *, exact=False):
@@ -73,11 +73,8 @@ def check_cache(raw_by_request, probe, pages, cache, scales, tail, *, exact=Fals
         blocks = len(raw) // BLOCK
         page, slot = positions(pages, request, torch.arange(blocks))
         actual_codes = cuda_codes[page, slot].view(FP8).reshape(-1, DIM)
-        if scales.size(1) == 32:
-            actual_scales = cuda_scales[page, slot].flatten()
-        else:
-            actual_scales = cuda_scales[page[:, 0], torch.arange(blocks) % (PAGE // BLOCK)]
-        expected_codes, expected_scales = quantize(pooled_centers(raw, probe), 32 * DIM // scales.size(1))
+        actual_scales = cuda_scales[page, slot].flatten()
+        expected_codes, expected_scales = quantize(pooled_centers(raw, probe))
         if exact:
             torch.testing.assert_close(
                 actual_codes.view(torch.uint8), expected_codes.view(torch.uint8), rtol=0, atol=0
@@ -118,11 +115,7 @@ def check_scores(
             keys = codes[page, slot].view(FP8).reshape(-1, DIM).float()
             query = q[rows].float()
             dot = (query @ keys.T).amax(dim=1).reshape(q_len, complete, 4)
-            if scales.size(1) == 32:
-                block_scores = (dot * scales_cpu[page, slot]).amax(dim=2)
-            else:
-                block_scales = scales_cpu[page[:, 0], blocks % (PAGE // BLOCK)]
-                block_scores = dot.amax(dim=2) * block_scales
+            block_scores = (dot * scales_cpu[page, slot]).amax(dim=2)
             block_scores *= sm_scale * math.log2(math.e)
             rankable = (blocks >= init) & (blocks < n_visible[:, None] - local)
             expected[rows, :complete] = torch.where(rankable, block_scores, -torch.inf)

@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from benchmark_msa2_stage1_fp8 import (
-    BLOCK, INIT_BLOCKS, LOCAL_BLOCKS, add_scale_option, ceil_div, prepare, uniform,
+    BLOCK, INIT_BLOCKS, LOCAL_BLOCKS, ceil_div, prepare, uniform,
 )
 from benchmark_msa2_stage3_fp8 import measure
 from suite_entry import use_local_msa
@@ -21,7 +21,6 @@ def parse_args():
     parser.add_argument("--kv-tokens", type=int, default=16384, help="total KV tokens per request")
     parser.add_argument("--source", choices=("stage1", "random", "ascending", "equal", "ties"),
                         default="stage1", help="use actual Stage1 scores or synthetic FP32 values")
-    add_scale_option(parser)
     parser.add_argument("--include-score", action="store_true",
                         help="also time Stage1 score followed by Top128 (requires --source stage1)")
     parser.add_argument("--seed", type=int, default=2026)
@@ -45,7 +44,7 @@ def make_scores(args, device):
         import msa
 
         case = uniform(args.phase, args.batch, args.q_len, args.kv_tokens, "random")
-        options = argparse.Namespace(seed=args.seed, shared_prefix=0, scale_dim=args.scale_dim)
+        options = argparse.Namespace(seed=args.seed, shared_prefix=0)
         _, calls = prepare(case, options, torch, msa, device)
         return calls["score"](), calls["score"]
 
@@ -92,7 +91,7 @@ def benchmark(args, device):
         records.append(dict(
             op=op, phase=args.phase, source=args.source, batch=args.batch, q_len=args.q_len,
             kv_tokens=args.kv_tokens, rows=rows, score_stride=width, seed=args.seed,
-            scale_dim=args.scale_dim if run_score else None, p50_us=p50, p90_us=p90,
+            p50_us=p50, p90_us=p90,
             warmup=args.warmup, samples=args.samples, calls_per_replay=args.calls_per_replay,
         ))
         print(f"{op:10s} {args.phase} B={args.batch} Q={args.q_len} KV={args.kv_tokens} "
@@ -112,7 +111,7 @@ def main():
     use_local_msa()
     from msa import cuda
 
-    source = f"stage1 D{args.scale_dim}" if args.source == "stage1" else args.source
+    source = "stage1 D128" if args.source == "stage1" else args.source
     print(f"{props.name} {arch} HIP {torch.version.hip}  {cuda.__file__}  source={source}",
           flush=True)
     with torch.cuda.device(device):

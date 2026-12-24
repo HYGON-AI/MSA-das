@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <utility>
+#include <tuple>
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -53,7 +53,7 @@ int prefill_ctas_per_cu(const ScoreParams& params) {
     return static_cast<int>(target);
 }
 
-void dispatch_prefill(const ScoreParams& params, int scale_dim, hipStream_t stream) {
+void dispatch_prefill(const ScoreParams& params, hipStream_t stream) {
     const int cus = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     const int64_t target = static_cast<int64_t>(cus) * prefill_ctas_per_cu(params);
     const int pages = params.score_stride / kBlocksPerPage;
@@ -66,7 +66,7 @@ void dispatch_prefill(const ScoreParams& params, int scale_dim, hipStream_t stre
         // doubling K reads. Keep the larger BM while 2 * K bytes >= Q bytes.
         const int min_pages = block_m / (2 * kCentersPerPage);
         if (block_m == 64 || (params.total_q >= rows && pages / splits >= min_pages)) {
-            launch_prefill_fp8(params, block_m, splits, scale_dim, stream);
+            launch_prefill_fp8(params, block_m, splits, stream);
             return;
         }
     }
@@ -84,9 +84,7 @@ void check_launch() {
     TORCH_CHECK(error == hipSuccess, "MSA2 Stage1 launch failed: ", hipGetErrorString(error));
 }
 
-// The cache owner chooses the layout once. Both producers and consumers
-// dispatch on tensor metadata only, including during graph capture.
-std::pair<PageTable, int> check_cache(
+PageTable check_cache(
     const at::Tensor& page_table, const at::Tensor& k_cache, const at::Tensor& k_scale,
     const at::Device& device) {
     TORCH_CHECK(page_table.dim() == 2, "page_table must be [batch, max_pages]");
@@ -97,12 +95,8 @@ std::pair<PageTable, int> check_cache(
     const int physical = checked_int(k_cache.size(0), "physical pages");
     check_tensor(k_cache, device, at::kFloat8_e4m3fn,
                  {physical, kCentersPerPage, kHeadDim}, "k_cache");
-    TORCH_CHECK(k_scale.dim() == 2 &&
-                    (k_scale.size(1) == kCentersPerPage || k_scale.size(1) == kBlocksPerPage),
-                "k_scale must be [physical_pages, 32] (D128) or [physical_pages, 8] (D512)");
-    check_tensor(k_scale, device, at::kFloat, {physical, k_scale.size(1)}, "k_scale");
-    const int scale_dim = k_scale.size(1) == kCentersPerPage ? kHeadDim : kHeadDim * kCentersPerBlock;
-    return {{page_table.data_ptr<int>(), width, physical}, scale_dim};
+    check_tensor(k_scale, device, at::kFloat, {physical, kCentersPerPage}, "k_scale");
+    return {page_table.data_ptr<int>(), width, physical};
 }
 
 }  // namespace
@@ -119,7 +113,7 @@ at::Tensor msa2_stage1_compress_fp8(
     const int total_new = checked_int(index_k.size(0), "total_new");
     check_tensor(index_k, device, at::kBFloat16, {total_new, kHeadDim}, "index_k");
     check_tensor(compress_query, device, at::kBFloat16, {kHeadDim}, "compress_query");
-    const auto [pages, scale_dim] = check_cache(page_table, k_cache, k_scale, device);
+    const auto pages = check_cache(page_table, k_cache, k_scale, device);
     const int batch = checked_int(page_table.size(0), "batch");
     check_tensor(cu_seqlens_k, device, at::kInt, {static_cast<int64_t>(batch) + 1}, "cu_seqlens_k");
     check_tensor(past_lens, device, at::kInt, {batch}, "past_lens");
@@ -144,7 +138,7 @@ at::Tensor msa2_stage1_compress_fp8(
         static_cast<uint8_t*>(k_cache.data_ptr()), k_scale.data_ptr<float>(),
         pages, total_new, max_new, tiles,
     };
-    launch_compress_fp8(params, grid, scale_dim, at::cuda::getCurrentCUDAStream().stream());
+    launch_compress_fp8(params, grid, at::cuda::getCurrentCUDAStream().stream());
     check_launch();
     return next_tail;
 }
@@ -160,7 +154,7 @@ std::tuple<at::Tensor, at::Tensor> msa2_stage1_block_max_fp8(
     check_device();
     const int total_q = checked_int(q.size(0), "total_q");
     check_tensor(q, device, at::kFloat8_e4m3fn, {total_q, kQHeads, kHeadDim}, "q");
-    const auto [pages, scale_dim] = check_cache(page_table, k_cache, k_scale, device);
+    const auto pages = check_cache(page_table, k_cache, k_scale, device);
     TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % kFp8LoadBytes == 0 &&
                     reinterpret_cast<uintptr_t>(k_cache.data_ptr()) % kFp8LoadBytes == 0,
                 "q and k_cache bases must be 8-byte aligned for gfx938 Stage1 FP8 loads");
@@ -192,9 +186,9 @@ std::tuple<at::Tensor, at::Tensor> msa2_stage1_block_max_fp8(
     };
     const auto stream = at::cuda::getCurrentCUDAStream().stream();
     if (is_prefill) {
-        dispatch_prefill(params, scale_dim, stream);
+        dispatch_prefill(params, stream);
     } else {
-        launch_decode_fp8(params, scale_dim, stream);
+        launch_decode_fp8(params, stream);
     }
     check_launch();
     return {score, visible};
