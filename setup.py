@@ -194,6 +194,7 @@ if legacy_targets:
             "csrc/gfx93/msa2/stage2/msa2_stage2_gfx938.cu",
             "csrc/gfx93/msa2/stage3/common/msa2_stage3.cu",
             "csrc/gfx93/msa2/stage3/prefill/msa2_stage3_attention_gfx938.cu",
+            "csrc/gfx93/msa2/stage3/decode/msa2_stage3_decode_gfx938.cu",
             "csrc/gfx93/msa2/stage3/decode/msa2_stage3_combine_gfx938.cu",
         ],
         extra_compile_args={

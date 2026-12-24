@@ -116,7 +116,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def(
         "msa2_stage3_attention_fp8",
         &msa2_stage3_attention_fp8,
-        "Run gfx938 sparse Q8KV8 attention. num_splits=0 selects automatically, 1/2/4/8 override it.",
+        "Run gfx938 sparse Q8KV8 attention. num_splits=0 selects automatically, 1/2/4/8/16 override it.",
         pybind11::arg("q"), pybind11::arg("kv"), pybind11::arg("indices"), pybind11::arg("lengths"),
         pybind11::arg("cu_seqlens_q"), pybind11::arg("seq_lens"),
         pybind11::arg("q_scale"), pybind11::arg("k_scale"), pybind11::arg("v_scale"),

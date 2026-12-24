@@ -41,7 +41,8 @@ struct AttentionParams {
     float sm_scale;
 };
 
-void launch_attention(const AttentionParams& params, int compute_units, hipStream_t stream);
+void launch_prefill(const AttentionParams& params, int compute_units, hipStream_t stream);
+void launch_decode(const AttentionParams& params, int compute_units, hipStream_t stream);
 void launch_combine(
     const float* partial_o, const float* partial_lse, c10::BFloat16* out, float* lse,
     int rows, int splits, hipStream_t stream);
