@@ -132,14 +132,15 @@ __device__ __forceinline__ void pool_and_quantize(
 
 #endif  // __gfx938__
 
+template<bool SingleToken>
 __global__ void stage1_compress_fp8_gfx938(CompressParams p) {
 #if defined(__gfx938__)
-    const int request = p.tiles_per_request == 1 ? blockIdx.x : blockIdx.x / p.tiles_per_request;
-    const int tile = blockIdx.x - request * p.tiles_per_request;
+    const int request = (SingleToken || p.tiles_per_request == 1) ? blockIdx.x : blockIdx.x / p.tiles_per_request;
+    const int tile = SingleToken ? 0 : blockIdx.x - request * p.tiles_per_request;
     const int begin = p.offsets[request];
     const int end = p.offsets[request + 1];
     const int past = p.past_lens[request];
-    if (begin < 0 || end < begin || end > p.total_new || end - begin > p.max_new ||
+    if (begin < 0 || end < begin || end > p.total_new || end - begin > (SingleToken ? 1 : p.max_new) ||
         past < 0 || static_cast<int64_t>(past) + end - begin >
             static_cast<int64_t>(p.pages.width) * kPageTokens) {
         __builtin_trap();
@@ -154,12 +155,26 @@ __global__ void stage1_compress_fp8_gfx938(CompressParams p) {
     const c10::BFloat16* fresh = p.index_k;
     if (begin < p.total_new) fresh += static_cast<int64_t>(begin) * kHeadDim;
     const Append append{fresh, p.raw_tail + tail_offset, past};
+    if constexpr (SingleToken) {
+        // No request can produce both a complete block and a new tail.
+        if (first_block == complete_blocks) {
+            constexpr int kPack = 8;
+            static_assert(kThreads * kPack == kBlockTokens * kHeadDim);
+            const int i = threadIdx.x * kPack;
+            const int rows = length % kBlockTokens;
+            if (i < rows * kHeadDim) {
+                const auto* src = append.row(first_block * kBlockTokens + i / kHeadDim) + i % kHeadDim;
+                __builtin_memcpy(p.next_tail + tail_offset + i, src, kPack * sizeof(c10::BFloat16));
+            }
+            return;
+        }
+    }
     if (first_block + tile < complete_blocks) {
         pool_and_quantize(p, append, request, first_block + tile);
     }
     // A separate output tail preserves the accepted prefix across draft
     // verification. Only the final incomplete block's prefix is live.
-    if (tile == 0) {
+    if (!SingleToken && tile == 0) {
         auto* next = p.next_tail + tail_offset;
         const int tail_start = complete_blocks * kBlockTokens;
         const int tail_elements = (length - tail_start) * kHeadDim;
@@ -175,7 +190,11 @@ __global__ void stage1_compress_fp8_gfx938(CompressParams p) {
 }  // namespace
 
 void launch_compress_fp8(const CompressParams& params, int grid, hipStream_t stream) {
-    stage1_compress_fp8_gfx938<<<grid, kThreads, 0, stream>>>(params);
+    if (params.max_new == 1) {
+        stage1_compress_fp8_gfx938<true><<<grid, kThreads, 0, stream>>>(params);
+    } else {
+        stage1_compress_fp8_gfx938<false><<<grid, kThreads, 0, stream>>>(params);
+    }
 }
 
 }  // namespace msa2_stage1

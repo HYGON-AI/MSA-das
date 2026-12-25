@@ -244,11 +244,14 @@ template<int Rows>
 void launch_rows(const ScoreParams& p, hipStream_t stream) {
     const int tiles = (p.total_q - 1) / Rows + 1;
     const int pages = int(unsigned(p.score_stride) / kBlocksPerPage);
-    // Keep about 1024 independent waves on gfx938 before increasing reuse.
+    // Target about 1024 waves on gfx938, with an earlier single-row crossover.
     // Only static shapes enter dispatch, so captured launches accept new lengths.
     const int64_t work = int64_t(tiles) * pages;
     constexpr int kTargetWaves = 1024;
-    int span = 1;
+    // With single-row tiles, start reusing Q at 24 page tasks per CU
+    // on the 72-CU BW1100. Leave multi-row tiles and later span steps unchanged.
+    constexpr int kSingleRowPairThreshold = 72 * 24;
+    int span = Rows == 1 && work >= kSingleRowPairThreshold ? 2 : 1;
     while (span < kMaxPagesPerWave && work >= kTargetWaves * (2 * span)) span *= 2;
     const int splits = (pages - 1) / (span * kWaves) + 1;
     const int y = splits > kMaxGridY ? kMaxGridY : splits;

@@ -153,6 +153,10 @@ __device__ __forceinline__ void reduce_bounds(
         reduce_pair<0x4e>(lo, hi);
         reduce_pair<0x124>(lo, hi);
         reduce_pair<0x128>(lo, hi);
+        // Every DPP row now has the same bounds. Broadcast from lane 0
+        // to keep the key width and radix shifts in scalar registers.
+        lo = __builtin_amdgcn_readfirstlane(lo);
+        hi = __builtin_amdgcn_readfirstlane(hi);
         return;
     }
     lo = ~0u;
@@ -164,12 +168,17 @@ __device__ __forceinline__ void reduce_bounds(
     }
 }
 
-__device__ __forceinline__ unsigned wave_prefix(unsigned x) {
-    // Inclusive scan within each DPP row of 16, then add preceding row totals.
+__device__ __forceinline__ unsigned row_prefix(unsigned x) {
+    // Inclusive scan within each DPP row of 16.
     x += __builtin_amdgcn_mov_dpp(x, 0x111, 0xf, 0xf, true);
     x += __builtin_amdgcn_mov_dpp(x, 0x112, 0xf, 0xf, true);
     x += __builtin_amdgcn_mov_dpp(x, 0x114, 0xf, 0xf, true);
     x += __builtin_amdgcn_mov_dpp(x, 0x118, 0xf, 0xf, true);
+    return x;
+}
+
+__device__ __forceinline__ unsigned wave_prefix(unsigned x) {
+    x = row_prefix(x);
     // row_bcast:15 to odd rows, then row_bcast:31 to the upper half-wave.
     x += __builtin_amdgcn_update_dpp(0, x, 0x142, 0xa, 0xf, true);
     x += __builtin_amdgcn_update_dpp(0, x, 0x143, 0xc, 0xf, true);
@@ -279,7 +288,7 @@ __device__ __forceinline__ unsigned select_mask(
         // The first DPP row covers all waves. Sum only preceding wave totals.
         static_assert(Waves <= 16);
         const unsigned count = lane < wave ? storage.counts[lane] : 0u;
-        prior += __builtin_amdgcn_readlane(wave_prefix(count), 15);
+        prior += __builtin_amdgcn_readlane(row_prefix(count), 15);
     } else {
         #pragma unroll
         for (int w = 0; w < Waves - 1; ++w)

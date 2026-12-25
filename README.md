@@ -294,6 +294,7 @@ print(out.shape, out.dtype)  # [32, 128, 192], torch.bfloat16
 - 索引 K 和主 KV 每个物理页均对应 128 个原始 token。索引 K 缓存为 `[P, 32, 128]`，`P` 是物理页数。Stage1 只支持 D128，每个中心的 128 个元素共享一个 scale。必须传入连续 FP32 `k_scale [P, 32]`。若旧缓存布局不匹配，需从原始 BF16 index K 重新压缩并重新捕获 Graph。
 - 示例中的张量在同一设备上连续存放。累计偏移、长度和页表为 int32。`cu_seqlens_k` 和 `cu_seqlens_q` 分别表示本轮追加的 K 和查询 Q 的累计偏移。`past_lens` 是追加前的 KV 长度，`seq_lens` 是追加后的长度。索引 K 与主 KV 可以使用不同的页表。
 - 压缩时传入旋转位置编码后的 BF16 `index_k [total_new, 128]` 和池化权重 `compress_query [128]`。每 4 个 token 做一次 Softmax 池化。缓存原地更新，`raw_tail [B, 16, 128]` 每行只使用前 `past_lens % 16` 个 token。试探追加若只接受部分 token，需用原始尾块和已接受的 K 重新执行追加。
+- Decode 时，若每个请求最多追加 1 个 token，可向 `msa2_stage1_compress_fp8` 传入 `max_new_tokens=1`。省略时，默认上限为整个 batch 的新增 token 数与单请求容量的较小值。
 - 打分时传入 FP8 E4M3FN `q [R, 16, 128]`。`score` 的列数是 `ceil(max_kv_len / 16)` 向上对齐到 32，默认按页表容量计算。不可见块和强制保留块的分数均为 `-inf`。自定义 `init_blocks` 和 `local_blocks` 时，Stage1 与 Stage2 必须使用相同的值。
 - Stage3 传入分页 KV `[P, 128, 256]` 和 `page_table`，或连续 KV `[Tkv, 1, 256]` 和 `kv_indptr`。两种寻址方式选其一。`q_scale`、`k_scale`、`v_scale` 各为单元素 FP32 张量。
 - 自动分片按主 KV 容量和总查询行数 `R` 选择。平均每请求超过 16 行 Q 时使用单片。短 Q 且 `R=1` 或 `R=2` 时，KV 容量超过 1024 个 token 会自动使用 16 片。例如 B1/Q1、B2/Q1 和 B1/Q2 都能触发。KV 容量按主缓存布局估算，实际有效长度仍由设备端读取。
