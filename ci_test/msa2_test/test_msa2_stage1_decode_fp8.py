@@ -63,6 +63,30 @@ def test_decode_across_blocks_pages_and_speculative_retry(gfx938):
         torch.testing.assert_close(result, prefill, atol=0, rtol=0)
 
 
+def test_decode_single_token_tail_and_completed_blocks(gfx938):
+    from msa import msa2_stage1_compress_fp8
+
+    # Cover every prior tail length, including requests with no new token.
+    generator = torch.Generator().manual_seed(2026)
+    past = list(range(16)) * 2
+    counts = [1] * 16 + [0] * 16
+    pages, cache, scales, tail = page_caches([16] * len(past), gfx938, generator)
+    history = torch.randn((len(past), 16, DIM), generator=generator).to(BF16)
+    tail.copy_(history)
+    probe = torch.randn(DIM, generator=generator).to(BF16).to(gfx938)
+    args = (probe, offsets(counts, gfx938), device_int(past, gfx938), pages.to(gfx938), tail)
+    for _ in range(2):
+        fresh = torch.randn((16, DIM), generator=generator).to(BF16).to(gfx938)
+        other_cache, other_scales = cache.clone(), scales.clone()
+        actual = msa2_stage1_compress_fp8(fresh, *args, cache, scales, max_new_tokens=1)
+        expected = msa2_stage1_compress_fp8(fresh, *args, other_cache, other_scales, max_new_tokens=2)
+        torch.testing.assert_close(cache.view(torch.uint8), other_cache.view(torch.uint8), rtol=0, atol=0)
+        torch.testing.assert_close(scales, other_scales, rtol=0, atol=0, equal_nan=True)
+        valid = torch.arange(16) < (torch.tensor(past) + torch.tensor(counts))[:, None] % 16
+        torch.testing.assert_close(actual.cpu()[valid], expected.cpu()[valid], rtol=0, atol=0)
+        torch.testing.assert_close(tail.cpu(), history, rtol=0, atol=0)
+
+
 def test_empty_append_and_query(gfx938):
     from msa import msa2_stage1_block_max_fp8, msa2_stage1_compress_fp8
 
@@ -129,6 +153,8 @@ def test_decode_graph_replays_live_lengths_and_page_table(gfx938):
 
 
 @pytest.mark.parametrize(("q_len", "width", "ragged"), [
+    (1, 428, [0, 2, 1, 1]),  # 1712 single-row pages, one per wave.
+    (1, 432, [0, 2, 1, 1]),  # 1728 pages, two per wave.
     (1, 513, [0, 2, 1, 1]),
     (1, 1025, [1, 0, 3, 0]),
     (1, 2049, [0, 0, 1, 3]),
@@ -145,7 +171,7 @@ def test_decode_graph_replays_cross_request_tiles(gfx938, q_len, width, ragged):
     query = q.to(gfx938)
     cache = torch.randn((64, 32, DIM), generator=generator).to(FP8).to(gfx938)
     scale = (torch.rand((64, 32), generator=generator) + 0.01).to(gfx938)
-    # The large padded stride covers 2, 4 and 8 pages per wave. Only
+    # The padded strides cover 1, 2, 4 and 8 pages per wave. Only
     # non-forced pages need mappings, including an intentionally shared prefix.
     lengths = [513, 1522, 1025, 3185]
     table = torch.full((4, width), -1, dtype=torch.int32)
