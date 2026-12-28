@@ -19,7 +19,7 @@ __device__ __forceinline__ void load_half_query(const uint64_t* q, int wave, int
         query[0][d] = __builtin_bit_cast(Fragment, q[head * (kQkDim / kPack) + 4 * d + octet]);
 }
 
-template<bool Compact, bool Packed>
+template<bool Compact, bool Packed, bool TryVerify = false>
 __device__ __forceinline__ Row start_query(
     const AttentionParams& p, int row, const uint64_t* q, Panel* tile, int wave, int lane) {
     static_assert(!Packed || Compact);
@@ -31,7 +31,7 @@ __device__ __forceinline__ Row start_query(
     // known up front, so the range checks can run under Q0 instead.
     const bool single = Compact && p.batch == 1 && (Packed || !p.kv_indptr);
     Row r;
-    if (!single) r = query_row<Packed>(p, row);
+    if (!single) r = query_row<Packed, TryVerify>(p, row);
     const int valid = single ? p.lengths[row] : 0;
     const int first = single ? p.cu_q[0] : 0;
     const int last = single ? p.cu_q[1] : 0;

@@ -65,7 +65,7 @@ __device__ __forceinline__ void load_keys(
     unsigned (&keys)[Items], const float* score, int start, int init, int end, int64_t stride) {
     // Consecutive IDs per thread make the final prefix scan stable. memcpy
     // allows vector loads even for rows with an odd stride or storage offset.
-    static_assert(Items % 4 == 0);
+    static_assert(Items % 2 == 0);
     if (start + Items <= stride) {
         __builtin_memcpy(keys, score + start, sizeof(keys));
     } else if (start < end) {
@@ -311,6 +311,35 @@ __device__ __forceinline__ unsigned select_mask(
     return selected | equal;
 }
 
+// No score reads are needed when every visible block fits, or all
+// slots are forced. Use the same rule for the fast and general paths.
+__device__ __forceinline__ int fixed_id(int id, int visible, int init, bool invalid) {
+    if (invalid || id >= visible) return -1;
+    if (visible <= kTopK || id < init) return id;
+    return visible - kTopK + id;
+}
+
+constexpr int kFillRows = 4;
+constexpr int kFillPack = 4;
+constexpr int kFillLanes = kTopK / kFillPack;
+static_assert(kTopK % kFillPack == 0);
+
+__global__ void fill_topk_kernel(TopkParams p, int rows) {
+    const int row = blockIdx.x * kFillRows + threadIdx.x / kFillLanes;
+    if (row >= rows) return;
+    const int visible = p.visible_blocks[row];
+    const bool invalid = visible < 0 || visible > p.stride || visible > kMaxBlocks;
+    const int begin = threadIdx.x % kFillLanes * kFillPack;
+    if (begin == 0) p.lengths[row] = invalid ? -1 : min(visible, kTopK);
+    int ids[kFillPack];
+    #pragma unroll
+    for (int i = 0; i < kFillPack; ++i) {
+        ids[i] = fixed_id(begin + i, visible, p.init, invalid);
+    }
+    // Caller-provided contiguous outputs need only be aligned to int.
+    __builtin_memcpy(p.indices + int64_t(row) * kTopK + begin, ids, sizeof(ids));
+}
+
 template <int Threads, int Items, TopkMode Mode = TopkMode::Direct>
 __global__ __launch_bounds__(Threads) void topk_kernel(TopkParams p) {
     constexpr int kWaves = Threads / kWaveSize;
@@ -328,11 +357,7 @@ __global__ __launch_bounds__(Threads) void topk_kernel(TopkParams p) {
     if (invalid || visible <= kTopK || need == 0) {
         if constexpr (Mode == TopkMode::Segment) return;
         if (tid == 0) p.lengths[row] = invalid ? -1 : min(visible, kTopK);
-        if (tid < kTopK) {
-            if (invalid || tid >= visible) out[tid] = -1;
-            else if (visible <= kTopK || tid < p.init) out[tid] = tid;
-            else out[tid] = visible - kTopK + tid;
-        }
+        if (tid < kTopK) out[tid] = fixed_id(tid, visible, p.init, invalid);
         return;
     }
 
@@ -602,13 +627,25 @@ std::tuple<at::Tensor, at::Tensor> msa2_stage2_topk_select(
     // paying for a second launch. More than one row per CU favors reuse.
     const int cu_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     const bool many_rows = rows > cu_count;
-    if (stride <= 512 || init_blocks + local_blocks == kTopK) {
+    if (rows >= 256 && (stride <= kTopK || init_blocks + local_blocks == kTopK)) {
+        const int blocks = (rows + kFillRows - 1) / kFillRows;
+        fill_topk_kernel<<<blocks, kFillRows * kFillLanes, 0, stream>>>(params, static_cast<int>(rows));
+    } else if (stride <= 256) {
+        topk_kernel<128, 2><<<rows, 128, 0, stream>>>(params);
+    } else if (stride <= 512 || init_blocks + local_blocks == kTopK) {
         topk_kernel<128, 4><<<rows, 128, 0, stream>>>(params);
+    } else if (many_rows && stride <= 768) {
+        topk_kernel<192, 4><<<rows, 192, 0, stream>>>(params);
     } else if (stride <= 1024) {
         if (many_rows)
             topk_kernel<128, 8><<<rows, 128, 0, stream>>>(params);
         else
             topk_kernel<256, 4><<<rows, 256, 0, stream>>>(params);
+    } else if (many_rows && stride <= 1536) {
+        topk_kernel<192, 8><<<rows, 192, 0, stream>>>(params);
+    } else if (!many_rows && stride <= 1792) {
+        // Seven waves cover 1792 keys without enabling the 2048-key probe.
+        topk_kernel<448, 4><<<rows, 448, 0, stream>>>(params);
     } else if (stride <= 2048) {
         topk_kernel<256, 8><<<rows, 256, 0, stream>>>(params);
     } else if (!many_rows && stride <= 4096) {
@@ -636,8 +673,12 @@ std::tuple<at::Tensor, at::Tensor> msa2_stage2_topk_select(
             topk_kernel<1024, 16><<<rows, 1024, 0, stream>>>(params);
     } else if (!many_rows) {
         launch_segmented<4096, 512>(params, rows, options, stream);
+    } else if (stride <= 3072) {
+        topk_kernel<256, 12><<<rows, 256, 0, stream>>>(params);
     } else if (stride <= 4096) {
         topk_kernel<256, 16><<<rows, 256, 0, stream>>>(params);
+    } else if (stride <= 6144) {
+        topk_kernel<256, 24><<<rows, 256, 0, stream>>>(params);
     } else if (stride <= 8192) {
         topk_kernel<256, 32><<<rows, 256, 0, stream>>>(params);
     } else if (stride <= 9216) {

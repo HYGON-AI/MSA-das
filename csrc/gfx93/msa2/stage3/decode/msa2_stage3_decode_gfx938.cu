@@ -40,7 +40,7 @@ enum class DecodeMode { Direct, Compact, Split, SingleTile };
 // Short queries may also run without splitting. Keep those CTAs here so
 // single-split decode can be tuned independently of the prefill traversal.
 template<DecodeMode Mode, int HeadGroups, bool DoubleBuffer = false, bool Packed = false,
-         bool Prioritize = !DoubleBuffer && Mode != DecodeMode::SingleTile>
+         bool Prioritize = !DoubleBuffer && Mode != DecodeMode::SingleTile, bool TryVerify = false>
 __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
 #if defined(__gfx938__)
     constexpr bool Compact = Mode == DecodeMode::Compact;
@@ -74,7 +74,7 @@ __global__ __launch_bounds__(256, 1) void decode_kernel(AttentionParams p) {
     // Start the scalar loads before resolving the request and its tiles.
     const float qs = *p.q_scale, ks = *p.k_scale, vs = *p.v_scale;
     const float p_scale = p.p_scale ? *p.p_scale : 1.0f;
-    const Row r = start_query<Compact, false>(p, row, q, storage[0], wave, lane);
+    const Row r = start_query<Compact, false, TryVerify>(p, row, q, storage[0], wave, lane);
     const int steps = (r.length + kBlocksPerTile - 1) / kBlocksPerTile;
     const int begin = Split ? (steps * split) >> shift : 0;
     const int end = Split ? (steps * (split + 1)) >> shift : steps;
@@ -189,6 +189,21 @@ void launch_split(const AttentionParams& p, int compute_units, hipStream_t strea
     }
 }
 
+// Restrict the Verify8 lookup to paged, unsplit BM128 grids. Keep
+// the other kernels free of the extra metadata loads and branches.
+template<bool TryVerify>
+void launch_direct(const AttentionParams& params, int compute_units, hipStream_t stream) {
+    const dim3 grid(params.rows);
+    if (params.rows <= compute_units) {
+        decode_kernel<DecodeMode::Direct, 2, true, false, false, TryVerify><<<grid, 256, 0, stream>>>(params);
+    } else if (params.rows > 2 * compute_units) {
+        // Large single-split grids benefit from three resident CTAs per CU.
+        decode_kernel<DecodeMode::Compact, 2, false, false, true, TryVerify><<<grid, 256, 0, stream>>>(params);
+    } else {
+        decode_kernel<DecodeMode::Direct, 2, false, false, true, TryVerify><<<grid, 256, 0, stream>>>(params);
+    }
+}
+
 }  // namespace
 
 void launch_decode(const AttentionParams& params, int compute_units, hipStream_t stream) {
@@ -204,17 +219,13 @@ void launch_decode(const AttentionParams& params, int compute_units, hipStream_t
         return;
     }
 
-    const bool half_heads = params.rows <= compute_units / 2;
-    const dim3 grid(params.rows, 1, half_heads ? 2 : 1);
-    if (half_heads) {
+    if (params.rows <= compute_units / 2) {
+        const dim3 grid(params.rows, 1, 2);
         decode_kernel<DecodeMode::Direct, 1, true><<<grid, 256, 0, stream>>>(params);
-    } else if (params.rows <= compute_units) {
-        decode_kernel<DecodeMode::Direct, 2, true><<<grid, 256, 0, stream>>>(params);
-    } else if (params.rows > 2 * compute_units) {
-        // Large single-split grids benefit from three resident CTAs per CU.
-        decode_kernel<DecodeMode::Compact, 2><<<grid, 256, 0, stream>>>(params);
+    } else if (params.rows == 8LL * params.batch && params.page_table) {
+        launch_direct<true>(params, compute_units, stream);
     } else {
-        decode_kernel<DecodeMode::Direct, 2><<<grid, 256, 0, stream>>>(params);
+        launch_direct<false>(params, compute_units, stream);
     }
 }
 

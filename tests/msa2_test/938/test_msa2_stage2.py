@@ -65,8 +65,28 @@ def test_exact_topk_tile_and_length_boundaries(gfx938, init, local):
     assert torch.equal(scores_gpu.cpu().view(torch.int32), score.view(torch.int32))
 
 
+@pytest.mark.parametrize(("width", "init", "local"), [(128, 1, 9), (257, 0, 128), (513, 127, 1)])
+def test_topk_fixed_rows_offset_outputs(gfx938, width, init, local):
+    from msa import msa2_stage2_topk_select
+
+    # One row in the last CTA. Neither path should read any of the NaNs.
+    rows = 257
+    score = torch.full((rows, width), torch.nan, dtype=torch.float32, device=gfx938)
+    counts = [-1, 0, 1, 127, 128, 129, width - 1, width, width + 1]
+    visible = device_int([counts[i % len(counts)] for i in range(rows - 1)] + [width], gfx938)
+    raw = torch.full((rows * 128 + 2,), -99, dtype=torch.int32, device=gfx938)
+    indices = raw[1:-1].view(rows, 128)
+    lengths = torch.full_like(visible, -99)
+    actual = msa2_stage2_topk_select(score, visible, init, local, indices, lengths)
+    assert actual[0].data_ptr() == indices.data_ptr() and actual[1].data_ptr() == lengths.data_ptr()
+    assert raw[0].item() == raw[-1].item() == -99
+    check_topk(actual, score, visible, init, local)
+
+
 @pytest.mark.parametrize(("rows", "width"), [
-    (5, 512), (5, 513), (97, 1024), (5, 1025), (5, 2049), (5, 4097),
+    (5, 255), (5, 256), (5, 512), (5, 513), (97, 513), (97, 768), (97, 1024),
+    (5, 1025), (5, 1792), (5, 1793), (97, 1025), (97, 1536), (5, 2049), (97, 3072),
+    (5, 4097), (97, 4097), (97, 6144),
     (97, 8192), (97, 9216), (5, 8449), (5, 9217), (5, 10241), (5, 10753),
     (5, 12288), (5, 12289), (5, 16384), (5, 16385),
     # On 72 CUs the 2048-column segments change CTA size at 9 rows,

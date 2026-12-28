@@ -64,7 +64,7 @@ struct Block {
     int count;
 };
 
-template<bool Packed>
+template<bool Packed, bool TryVerify>
 __device__ __forceinline__ Row query_row(const AttentionParams& p, int row) {
     const int valid = p.lengths[row];
     // Validate the one-query mapping on device. Equal row and batch
@@ -75,6 +75,16 @@ __device__ __forceinline__ Row query_row(const AttentionParams& p, int row) {
         if (valid <= 0 || valid > kTopK) return {0, -1, 0, 0};
         if (a == row && b == row + 1 && len > 0)
             return {row, len - 1, valid, 0};
+    }
+    // A Verify8 grid can be replayed with a ragged batch. Check both
+    // endpoints before skipping the search, even on the specialized grid.
+    if (TryVerify && !p.kv_indptr && p.rows == 8LL * p.batch) {
+        const int req = row / 8;
+        const int a = p.cu_q[req], b = p.cu_q[req + 1];
+        const int len = p.seq_lens[req];
+        if (valid <= 0 || valid > kTopK) return {0, -1, 0, 0};
+        if (a == 8 * req && b == 8 * req + 8 && len >= 8)
+            return {req, len - (b - row), valid, 0};
     }
     if (valid <= 0 || valid > kTopK) return {0, -1, 0, 0};
     int request = 0;

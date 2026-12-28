@@ -298,7 +298,11 @@ __global__ void stage1_prefill_fp8_gfx938(ScoreParams p, int per_split, int extr
     constexpr int kRows = BlockM / kQHeads;
     constexpr int kRowsPerWave = kRows / kWaves;
     static_assert(kRowsPerWave == 1 || kRowsPerWave == 2 || kRowsPerWave == 4);
-    const int row_start = blockIdx.x * kRows;
+    // For a single BM256 request with complete query tiles, schedule
+    // the longer rows first on the last KV split.
+    const bool reverse = Single && blockIdx.y + 1 == gridDim.y;
+    const int row_tile = reverse ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
+    const int row_start = row_tile * kRows;
     const int split = blockIdx.y;
     constexpr int kGroupPages = BlockM == 256 ? kWaves : 1;
     const int group_begin = split * per_split + min(split, extra);
