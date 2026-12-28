@@ -47,20 +47,10 @@ __device__ __forceinline__ void warp_bitonic_sort_asc32(uint32_t& key) {
 }
 
 // Identity: K <= 16 → [0, 1, ..., valid_count-1, -1, ...]
-__global__ void identity_fill_kernel(int32_t* __restrict__ out,
-                                     uint32_t total_qo_len,
-                                     uint32_t num_qo_heads,
-                                     uint32_t max_k_tiles,
-                                     uint32_t num_valid_pages) {
-    const uint32_t bid = blockIdx.x;
-    const uint32_t qo_head_idx = bid / total_qo_len;
-    const uint32_t t = bid % total_qo_len;
-    int32_t* row = out + (static_cast<size_t>(t) * num_qo_heads + qo_head_idx) * kTopK;
-    const uint32_t valid_count =
-        (num_valid_pages < max_k_tiles) ? num_valid_pages : max_k_tiles;
-    for (uint32_t i = threadIdx.x; i < kTopK; i += blockDim.x) {
-        row[i] = (i < valid_count) ? static_cast<int32_t>(i) : static_cast<int32_t>(-1);
-    }
+__global__ void identity_fill_kernel(int32_t* __restrict__ out, uint64_t elements, int valid) {
+    const uint64_t offset = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int id = threadIdx.x % kTopK;
+    if (offset < elements) out[offset] = id < valid ? id : -1;
 }
 
 // [Hq, K, Q] → [Hq * Q, K], force begin/end pages to FLT_MAX.
@@ -162,9 +152,12 @@ void launch_identity(int32_t* out,
                      uint32_t max_k_tiles,
                      uint32_t num_valid_pages,
                      hipStream_t stream) {
-    const uint32_t num_rows = total_qo_len * num_qo_heads;
-    identity_fill_kernel<<<num_rows, 32, 0, stream>>>(
-        out, total_qo_len, num_qo_heads, max_k_tiles, num_valid_pages);
+    // Every row has the same IDs. Coalesce 16 rows per CTA.
+    constexpr int threads = 256;
+    static_assert(threads % kTopK == 0);
+    const uint64_t elements = uint64_t(total_qo_len) * num_qo_heads * kTopK;
+    identity_fill_kernel<<<(elements + threads - 1) / threads, threads, 0, stream>>>(
+        out, elements, std::min(max_k_tiles, num_valid_pages));
 }
 
 void launch_transpose_force(const float* in,
@@ -216,12 +209,20 @@ void launch_gfx938(Input p, hipStream_t stream) {
         small_top16_kernel<4><<<grid, 256, 0, stream>>>(p);
     } else if (p.K <= kMaxGroupedPages && rows >= 256) {
         const dim3 groups((p.Q + 7) / 8, p.H), block(256, 2);
-        if (p.K <= 768)
+        if (p.K <= 512)
+            select_top16_kernel<8, 8><<<groups, block, 0, stream>>>(p);
+        else if (p.K <= 768)
             select_top16_kernel<8, 12><<<groups, block, 0, stream>>>(p);
         else if (p.K <= 1152)
             select_top16_kernel<8, 18><<<groups, block, 0, stream>>>(p);
+        else if (p.K <= 1280)
+            select_top16_kernel<8, 20><<<groups, block, 0, stream>>>(p);
         else
             select_top16_kernel<8, 32><<<groups, block, 0, stream>>>(p);
+    } else if (p.K <= 512) {
+        select_top16_kernel<1, 2><<<grid, 256, 0, stream>>>(p);
+    } else if (p.K <= 768) {
+        select_top16_kernel<1, 3><<<grid, 256, 0, stream>>>(p);
     } else if (p.K <= 1280) {
         select_top16_kernel<1, 5><<<grid, 256, 0, stream>>>(p);
     } else if (p.K <= 4096) {

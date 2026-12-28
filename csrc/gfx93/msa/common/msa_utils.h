@@ -38,11 +38,11 @@ __device__ __forceinline__ void msa128_load_kv(
 }
 }  // namespace flash
 
-// 64x16 transposed matrix load. MSA QK/PV tile 128 headdim as 2x64, which the
-// DSA 32x16 / 32x32 helpers cannot express directly.
+// Each 16-token BF16 panel spans half of a 128-channel head.
+// QK transposes K in LDS. PV consumes V without a transpose.
 #define MATRIX_LOAD_64X16_B16_LDS_TRANS(LDSADDR, SRSRC, R, T)                          \
     do {                                                                                \
-        int soffset__ = static_cast<int>(static_cast<uint32_t>(LDSADDR) + 0x80000000u);  \
+        int soffset__ = static_cast<int>(LDSADDR);                                       \
         asm volatile(                                                                    \
             "s_nop 4\n\t"                                                                \
             "matrix_load_64x16_b16 %0, %1, moffset:%2 " #R #T " lds\n\t"                 \
@@ -51,11 +51,12 @@ __device__ __forceinline__ void msa128_load_kv(
             : "memory");                                                                 \
     } while (0)
 
-template <int r, int t, class DataType>
+template <int r, int t, bool Transpose = true, class DataType>
 __forceinline__ __device__ void inline_matrix_load_64x16_b16_lds_trans(
     DataType* shared_addr, vec4_uint srsrc, int lds_offset, const int matrix_offset) {
 #if defined(__gfx938__)
-    int lds_addr = static_cast<int>(reinterpret_cast<size_t>(shared_addr) + lds_offset);
+    uint32_t lds_addr = static_cast<uint32_t>(reinterpret_cast<size_t>(shared_addr) + lds_offset);
+    if constexpr (Transpose) lds_addr |= 0x80000000u;
     if constexpr (r && t) {
         MATRIX_LOAD_64X16_B16_LDS_TRANS(lds_addr, srsrc, r, t);
     } else if constexpr (r && !t) {

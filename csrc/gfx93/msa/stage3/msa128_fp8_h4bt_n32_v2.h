@@ -137,6 +137,7 @@ struct Msa128Fp8V2Stream {
         return __builtin_amdgcn_readlane(meta_nvalid, group);
     }
 
+    template<bool FullPage = false>
     __forceinline__ __device__ void issue(int pos) const {
         // Only the first N_SLOTS loads can come from the previous tile.
         if (pos % LOADS_PER_BLOCK < N_SLOTS && pos >= total_loads) return;
@@ -146,8 +147,11 @@ struct Msa128Fp8V2Stream {
         const int g = is_k ? (j >> 1) : ((j - 8) & 3);
         const int half = is_k ? (j & 1) : ((j - 8) >> 2);
         const int group = b * 4 + g;
-        const int idx0 = __builtin_amdgcn_readlane(meta_idx0, group);
-        const int n_valid = __builtin_amdgcn_readlane(meta_nvalid, group);
+        // Only a full direct page guarantees that the four groups are
+        // contiguous. Token indices can span unrelated physical pages.
+        const int idx0 = FullPage ? __builtin_amdgcn_readlane(meta_idx0, b * 4) + g * 32
+                                  : __builtin_amdgcn_readlane(meta_idx0, group);
+        const int n_valid = FullPage ? 32 : __builtin_amdgcn_readlane(meta_nvalid, group);
         // Empty groups still advance the MLS pipeline. Read only row 0 so
         // even a cache shorter than 32 tokens stays within the allocation.
         const int nm_filter = inline_min_max<0, 31>(32 - n_valid);
@@ -177,13 +181,14 @@ struct Msa128Fp8V2Stream {
     }
 };
 
-template<int N_SLOTS, int kBlockN, typename ElementAccum, bool FullBlock>
+template<int N_SLOTS, int kBlockN, typename ElementAccum, bool FullBlock, bool Paged>
 __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_fp8_v2(
         const Msa128Fp8V2Stream<N_SLOTS>& st,
         union_vec16_fp8 q_reg[2],
         vec4_Accum<ElementAccum> s_reg[kBlockN / 32][2],
         int n_block) {
     static_assert(kBlockN == 128, "MSA128 FP8 v2 QK: kBlockN must be 128");
+    static_assert(N_SLOTS <= 8, "QK prefetch must stay within the current tile");
     constexpr int N_GROUPS = kBlockN / 32;
 
     #pragma unroll
@@ -211,7 +216,7 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_fp8_v2(
             flash::wait_lds_data_arrived<false>(0);
         }
         // The slot is drained into VGPRs; refill it N_SLOTS positions ahead.
-        st.issue(pos + N_SLOTS);
+        st.template issue<FullBlock && Paged>(pos + N_SLOTS);
         if (live) {
             #pragma unroll
             for (int n = 0; n < 2; ++n) {
@@ -243,7 +248,7 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_fp8_v2(
     }
 }
 
-template<int N_SLOTS, int kBlockN, typename ElementAccum, bool FullBlock>
+template<int N_SLOTS, int kBlockN, typename ElementAccum, bool FullBlock, bool Paged>
 __forceinline__ __device__ void pv_gemm_msa128_h4bt_n32_fp8_v2(
         const Msa128Fp8V2Stream<N_SLOTS>& st,
         msa128_fp8_p8 p8_reg[kBlockN / 32],
@@ -269,7 +274,12 @@ __forceinline__ __device__ void pv_gemm_msa128_h4bt_n32_fp8_v2(
             DS_READ_MATRIX_32x32_B8_ALT2(addr + 32, v_regs[1].i32x4, false)
             flash::wait_lds_data_arrived<false>(0);
         }
-        st.issue(pos + N_SLOTS);
+        // PV also prefetches the next tile. Its valid count is independent.
+        if (jj + N_SLOTS < 8) {
+            st.template issue<FullBlock && Paged>(pos + N_SLOTS);
+        } else {
+            st.issue(pos + N_SLOTS);
+        }
         if (live) {
             #pragma unroll
             for (int t = 0; t < 2; ++t) {

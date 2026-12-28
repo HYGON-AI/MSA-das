@@ -465,23 +465,16 @@ __forceinline__ __device__ void pv_gemm_msa128_h4bt_n32_ss_topk2048_fast(
     constexpr int STAGE_ELEMS = WARP_K * TILE_N;
     constexpr int STAGE_BYTES = STAGE_ELEMS * ELEMENT_BYTES;
     constexpr int WARP_V_BYTES = 2 * STAGE_BYTES;
-    constexpr int V_LOAD_REQUESTS = 2;
+    constexpr int V_LOAD_REQUESTS = flash::msa128_panel_requests<Index>;
 
     int v_lds_base = reinterpret_cast<size_t>(v_lds);
-    int tid = threadIdx.x % 64;
     union_vec4_f16x2<Element> v_reg[2];
 
     auto issue = [&](int pos) {
         const int slot = pos % 2;
-        const int idx = flash::msa128_nonneg_index(
-            index_ptr[n_loop_real * kBlockK + (pos % N_GROUPS) * 16 + tid / 4]);
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int off = (warp_id * 2 * STAGE_ELEMS + slot * STAGE_ELEMS + h * 32 * 16)
-                          * ELEMENT_BYTES / 4;
-            flash::msa128_load_kv<Indexed>(v_lds, v_ptr, off, (pos / N_GROUPS) * 32 + h * 16,
-                                            tid % 4 * 4, idx, seqlen_v_stride);
-        }
+        const int row = flash::msa128_panel_row(index_ptr, n_loop_real * kBlockK + (pos % N_GROUPS) * 16);
+        flash::msa128_load_panel<false, Indexed>(v_lds, v_ptr, warp_id * 2 + slot,
+            pos / N_GROUPS, seqlen_v_stride, index_ptr, row);
     };
     // msa_prefill_nopage_64_h4bt_n32_ss prefetches V panels 0 and 1 before softmax.
     // After reading each LDS slot, reuse it for panel pos + 2.
@@ -1123,52 +1116,27 @@ __forceinline__ __device__ void pv_gemm_msa128_decode_h4_nopage_64_new_999_1(
     constexpr int STAGE_ELEMS = WARP_K * TILE_N;
     constexpr int STAGE_BYTES = STAGE_ELEMS * ELEMENT_BYTES;
     constexpr int WARP_V_BYTES = 2 * STAGE_BYTES;
-    constexpr int V_LOAD_REQUESTS = 2;
+    constexpr int V_LOAD_REQUESTS = flash::msa128_panel_requests<Index>;
 
     int v_lds_base = reinterpret_cast<size_t>(v_lds);
-    int tid = threadIdx.x % 64;
     union_vec4_f16x2<Element> v_reg[2];
 
-    int index_topk[4];
-    index_topk[0] = flash::msa128_nonneg_index(
-        index_ptr[(n_loop_real * 64) + 0 * 16 + (tid / 4)]);
-    index_topk[1] = flash::msa128_nonneg_index(
-        index_ptr[(n_loop_real * 64) + 1 * 16 + (tid / 4)]);
-    index_topk[2] = flash::msa128_nonneg_index(
-        index_ptr[(n_loop_real * 64) + 2 * 16 + (tid / 4)]);
-    index_topk[3] = flash::msa128_nonneg_index(
-        index_ptr[(n_loop_real * 64) + 3 * 16 + (tid / 4)]);
+    int rows[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        rows[i] = flash::msa128_panel_row(index_ptr, n_loop_real * 64 + i * 16);
+    }
 
     #pragma unroll
     for (int v_pass = 0; v_pass < 2; ++v_pass) {
-        const int g_offset_v = tid % 4 * 4;
-        // flash::wait_all_warp_arrived();
-        if(v_pass == 1) {
-            #pragma unroll
-            for (int col_part = 0; col_part < 2; ++col_part) {
-                int lds_offset = __builtin_amdgcn_readfirstlane(
-                    warp_id * (WARP_V_BYTES / 4) + col_part * 32 * 16 * ELEMENT_BYTES / 4);
-                int g_offset_s = v_pass * 32 + col_part * 16;
-                flash::msa128_load_kv<DecodeCLoad>(v_lds, v_ptr, lds_offset, g_offset_s,
-                    g_offset_v, index_topk[0], seqlen_v_stride);
-            }
+        if (v_pass == 1) {
+            flash::msa128_load_panel<false, DecodeCLoad>(v_lds, v_ptr, warp_id * 2, v_pass,
+                seqlen_v_stride, index_ptr, rows[0]);
         }
-        
         int lds_stage_id = 1;
-
         for (int total_loop = 1; total_loop < 4; ++total_loop) {
-            {
-                // flash::wait_all_warp_arrived();
-                #pragma unroll
-                for (int col_part = 0; col_part < 2; ++col_part) {
-                    int lds_offset = __builtin_amdgcn_readfirstlane(
-                        (lds_stage_id * STAGE_ELEMS + warp_id * 2 * STAGE_ELEMS + col_part * 32 * 16) * ELEMENT_BYTES / 4);
-                    int g_offset_s = v_pass * 32 + col_part * 16;
-                    flash::msa128_load_kv<DecodeCLoad>(v_lds, v_ptr, lds_offset, g_offset_s,
-                        g_offset_v, index_topk[total_loop], seqlen_v_stride);
-                }
-            }
-
+            flash::msa128_load_panel<false, DecodeCLoad>(v_lds, v_ptr, warp_id * 2 + lds_stage_id,
+                v_pass, seqlen_v_stride, index_ptr, rows[total_loop]);
             flash::wait_buffer_data_arrived<false>(V_LOAD_REQUESTS);
 
             lds_stage_id ^= 1;
@@ -1273,30 +1241,6 @@ __forceinline__ __device__ void pv_gemm_msa128_decode_prefetch_v(
     static_assert (WARP_M == 16, "MSA128 decode h4 PV: WARP_M must be 16");
     static_assert (kHeadDimV == 128, "MSA128 decode h4 PV: kHeadDimV must be 128");
 
-    constexpr int ELEMENT_BYTES = sizeof(Element);
-    constexpr int WARP_K = 16;
-    constexpr int TILE_N = 64;
-    constexpr int STAGE_ELEMS = WARP_K * TILE_N;
-    constexpr int STAGE_BYTES = STAGE_ELEMS * ELEMENT_BYTES;
-    constexpr int WARP_V_BYTES = 2 * STAGE_BYTES;
-    constexpr int V_LOAD_REQUESTS = 2;
-
-    int v_lds_base = reinterpret_cast<size_t>(v_lds);
-    int tid = threadIdx.x % 64;
-    union_vec4_f16x2<Element> v_reg[2];
-
-    int index_topk[4];
-    index_topk[0] = flash::msa128_nonneg_index(
-        index_ptr[(n_loop_real * 64) + 0 * 16 + (tid / 4)]);
-
-    const int g_offset_v = tid % 4 * 4;
-    #pragma unroll
-    for (int col_part = 0; col_part < 2; ++col_part) {
-        int lds_offset = __builtin_amdgcn_readfirstlane(
-            warp_id * (WARP_V_BYTES / 4) + col_part * 32 * 16 * ELEMENT_BYTES / 4);
-        int g_offset_s = 0 * 32 + col_part * 16;
-        flash::msa128_load_kv<DecodeCLoad>(v_lds, v_ptr, lds_offset, g_offset_s,
-            g_offset_v, index_topk[0], seqlen_v_stride);
-    }
-
+    flash::msa128_load_panel<false, DecodeCLoad>(v_lds, v_ptr, warp_id * 2, 0,
+        seqlen_v_stride, index_ptr, flash::msa128_panel_row(index_ptr, n_loop_real * 64));
 }
