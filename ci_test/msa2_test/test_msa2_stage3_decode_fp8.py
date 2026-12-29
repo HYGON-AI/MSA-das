@@ -212,6 +212,47 @@ def test_decode_graph_replay(gfx938, splits, effective):
         assert torch.count_nonzero(partial_o).item() == 0 and torch.isneginf(partial_lse).all().item()
 
 
+@pytest.mark.parametrize("batch", [5, 10, 19])
+def test_verify8_graph_ragged(gfx938, batch):
+    from msa import msa2_stage3_attention_fp8
+
+    # Hit the three unsplit BM128 kernels. Change the ownership of rows
+    # without changing the launch shape or recapturing the graph.
+    gen = torch.Generator().manual_seed(938 + batch)
+    rows = 8 * batch
+    q = torch.randn((rows, 128, 256), generator=gen).to(FP8)
+    seq_lens = [161 - i % 7 for i in range(batch)]
+    kv = [torch.randn((n, 256), generator=gen).to(FP8).float() for n in seq_lens]
+    cache, pages = paged_kv(kv, gfx938, gen)
+    ids = torch.arange(128, dtype=torch.int32).repeat(rows, 1)
+    valid = [11 if i % 9 else 0 for i in range(rows)]
+    cu = offsets([8] * batch, gfx938)
+    scales = (1.0, 0.5, 0.5, 128.0, 1 / 16)
+    qs, ks, vs, ps = scale_tensors(scales[:4], gfx938)
+    args = (q.to(gfx938), cache, ids.to(gfx938), device_int(valid, gfx938),
+            cu, device_int(seq_lens, gfx938), qs, ks, vs)
+
+    def launch():
+        return msa2_stage3_attention_fp8(
+            *args, page_table=pages, p_scale=ps, num_splits=1, return_lse=True,
+        )
+
+    with torch.cuda.device(gfx938):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            launch()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            actual = launch()
+        for lengths in ([8] * batch, [0, 16, 7, 9] + [8] * (batch - 4)):
+            cu.copy_(offsets(lengths, gfx938))
+            graph.replay()
+            expected = reference_attention(q.float(), kv, ids, valid, lengths, seq_lens, scales)
+            check_result(actual, *expected)
+
+
 @pytest.mark.parametrize("splits", [8, 16])
 def test_decode_graph_ragged_full_topk(gfx938, splits):
     from msa import msa2_stage3_attention_fp8
