@@ -192,10 +192,23 @@ inline int stage1_choose_pages(const Stage1Selection& sel, int num_cus, CtasAt c
     // finely, then grow the group once there are enough CTAs to hide MLS.
     const int64_t work = ctas_at(1);
     if (work <= 2 * cus) return 1;
+    // One page still fits in three rounds. Right above two rounds,
+    // keep the short final group to amortize the Q loads.
+    if (work > 9 * cus / 4 && work <= 3 * cus) return 1;
     if (work <= 8 * cus) return 2;
+    // Avoid lightly occupied last rounds with four pages per CTA.
+    // The three- and five-page groups cap the longest stream at 15
+    // and 30 pages. Include per-request rounding in the CTA count.
+    if (sel.kernel == Stage1Kernel::kPrefillFp8V8) {
+        if (work > 13 * cus && work <= 15 * cus && ctas_at(3) <= 5 * cus) return 3;
+        if (work > 28 * cus && work < 30 * cus && ctas_at(5) < 6 * cus) return 5;
+    }
     // Use 16 or 32 pages if at least 2.5 rounds of six CTAs/CU remain.
     if (ctas_at(32) >= 15 * cus) return 32;
     if (ctas_at(16) >= 15 * cus) return 16;
+    // Reuse Q over twelve BF16 pages while retaining 18-20 CTAs/CU.
+    if (sel.kernel == Stage1Kernel::kPrefillBf16V10 &&
+        work > 216 * cus && ctas_at(12) <= 20 * cus) return 12;
     const int rounds = sel.kernel == Stage1Kernel::kPrefillBf16V10 ? 4 : 6;
     return ctas_at(kPrefillPages) < rounds * cus ? 4 : kPrefillPages;
 }

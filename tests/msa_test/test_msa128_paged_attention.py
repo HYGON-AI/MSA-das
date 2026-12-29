@@ -118,6 +118,9 @@ class PagedAttentionTests(unittest.TestCase):
                 (3, 1, 9, 9, 2, 1), (1, 1, 16, 16, 0, 0), (4, 1, 17, 17, 1, 2),
                 (8, 8, 129, 127, 4, 2), (2, 8, 1153, 1153, 0, 0), (8, 8, 1153, 1153, 0, 0),
                 (2, 37, 256, 256, 8, 8), (1, 129, 513, 513, 0, 0),
+                # Prefill groups of 1, 3, 5 and 12 pages on 72 CUs.
+                (1, 128, 96, 95, 1, 1), (1, 128, 512, 512, 1, 2),
+                (1, 1024, 128, 128, 0, 0), (1, 2048, 512, 511, 1, 2),
                 (1, 3, 2049, 2049, 0, 4), (1, 1, 12160, 12160, 16, 0),
             ):
                 with self.subTest(dtype=dtype, case=case):
@@ -258,18 +261,49 @@ class PagedAttentionTests(unittest.TestCase):
                                        rtol=0, atol=0.01)
             torch.testing.assert_close(lse[:, :, 0], logits.logsumexp(-1), rtol=0, atol=1e-4)
 
+    def test_prefill_paged_tile_order(self):
+        # Cover the short-pool traversal, both FP8 residency limits and
+        # the transition from a full final CTA to a single live query.
+        for dtype, rows, pool in (
+            (BF16, 257, 16), (FP8, 257, 16), (FP8, 257, 24),
+            (FP8, 513, 5), (FP8, 432, 32), (FP8, 433, 32),
+        ):
+            limit = min(pool * 128, 2048)
+            q = rand(dtype, rows, 64, 128)
+            k, v = (rand(dtype, pool, 128, 4, 128) for _ in range(2))
+            pages = torch.arange(16, **INT).repeat(rows, 4, 1)
+            table = torch.arange(pool, **INT).unsqueeze(0)
+            ends = torch.full((rows,), limit, **INT)
+            batch = torch.zeros(rows, **INT)
+            attention(q, k, v, pages, ends, table)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = attention(q, k, v, pages, ends, table)
+            for start in (0, limit - rows):
+                ends.copy_(torch.arange(start + 1, start + 1 + rows, **INT))
+                table.copy_(torch.randperm(pool, **INT))
+                graph.replay()
+                tokens = token_oracle(pages, ends, table, batch, len(k) * 128)
+                torch.testing.assert_close(actual, attention(q, k, v, tokens),
+                                           rtol=0, atol=0, equal_nan=True)
+
     def test_partial_physical_page(self):
         pages = torch.zeros(3, 4, 16, **INT)
         pages[..., ::2] = -1
         for dtype in (FP8, BF16):
             q = rand(dtype, 3, 64, 128)
             k, v = (rand(dtype, 128, 4, 128) for _ in range(2))
-            for length in (1, 17, 31, 32, 33, 127):
+            for length in (1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127):
                 ends = torch.tensor([0, 1, length], **INT)
                 expected = attention(q, k, v, pages, ends)
                 # Test physical clipping independently of the logical bound.
                 ends[-1] = 128
-                actual = attention(q, k[:length], v[:length], pages, ends)
+                # A masked suffix must never feed a NaN into PV, even at
+                # an exact 16-row panel boundary.
+                kc, vc = k.clone(), v.clone()
+                for cache in (kc, vc):
+                    cache[length:].view(torch.uint8).fill_(0xff)
+                actual = attention(q, kc[:length], vc[:length], pages, ends)
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
     def test_large_bf16_cache(self):

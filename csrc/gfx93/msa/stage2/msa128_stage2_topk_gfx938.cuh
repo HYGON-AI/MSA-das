@@ -523,8 +523,8 @@ __device__ __forceinline__ void select_candidates(
         for (int j = 0; j < Items; ++j) count += values[j] >= cut;
     }
     int pos = 0;
-    if constexpr (Rows == 1 && Items == 5) {
-        // For five scores per lane, three ballots give both the wave
+    if constexpr (Rows == 1 && Items <= 5) {
+        // For up to five scores per lane, 2-3 ballots give the wave
         // count and each lane's exclusive prefix. Reserve once per wave.
         int n = 0;
         const unsigned long long prev = (1ull << lane) - 1;

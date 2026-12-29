@@ -3,6 +3,8 @@
 // Fixed split-KV uses a half wave per head (a full wave for 32 splits).
 // The variable-split fallback retains the original 16 lanes per head.
 
+#include <utility>
+
 #include <hute/tensor.hpp>
 #include <hytlass/hytlass.h>
 #include <hytlass/array.h>
@@ -211,11 +213,26 @@ flash_fwd_mla_combine_kernel(const CombineParams params) {
     }
 }
 
+// After folding halves at distance 16 (32 splits only), each 16-lane row
+// is periodic with period 2 * Delta. A row rotation is then equivalent to
+// XOR for distances 8 and 4. Quad permutations handle distances 2 and 1.
+template<int Delta, bool Maximum>
+__device__ __forceinline__ float msa128_reduce_splits(float x) {
+    constexpr int ctrl = Delta == 8 ? 0x128 : Delta == 4 ? 0x124 : Delta == 2 ? 0x4e : 0xb1;
+    const float y = Delta == 16
+        ? __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401f))
+        : __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), ctrl, 0xf, 0xf, true));
+    const float z = Maximum ? max(x, y) : x + y;
+    if constexpr (Delta > 1) return msa128_reduce_splits<Delta / 2, Maximum>(z);
+    return z;
+}
+
 // One half wave per head. Lane i reads four consecutive FP32 channels.
-// For 32 splits each half covers 16 splits of the same head, as before.
+// For 32 splits each half covers 16 splits of the same head.
 template<typename ElementT, int Splits, int Threads>
 __global__ void __launch_bounds__(Threads)
 flash_fwd_mla_combine_kernel_fixed(const CombineParams params) {
+    static_assert(Splits >= 2 && Splits <= 32 && (Splits & (Splits - 1)) == 0);
     constexpr int heads_per_wave = Splits == 32 ? 1 : 2;
     constexpr int count = Splits == 32 ? 16 : Splits;
     const int batch_idx = blockIdx.x;
@@ -231,8 +248,11 @@ flash_fwd_mla_combine_kernel_fixed(const CombineParams params) {
         + s_q_idx * params.stride_lse_accum_s_q + head_idx;
     const float* part = params.o_accum + (base + split_begin) * params.stride_o_accum_split
         + s_q_idx * params.stride_o_accum_s_q + head_idx * params.stride_o_accum_h_q + dim;
-    const int index = Splits == 32 ? lane : lane % 32;
-    float v = index < Splits ? lse[index * params.stride_lse_accum_split] : -INFINITY;
+    // Repeat the LSE inputs within each half wave. For 32 splits, swap
+    // halves of the input in lanes 32..63 so each half can broadcast
+    // its own output weights from its first 16 lanes.
+    const int index = (lane % Splits) ^ split_begin;
+    float v = lse[index * params.stride_lse_accum_split];
     // Issue all partial-output loads before the LSE reduction.
     float4 buffer[count];
     #pragma unroll
@@ -241,27 +261,27 @@ flash_fwd_mla_combine_kernel_fixed(const CombineParams params) {
     }
 
     v = (v == v && !flash::is_positive_infinity(v)) ? v : -INFINITY;
-    float m = v;
-    #pragma unroll
-    for (int offset = Splits == 32 ? 32 : 16; offset; offset /= 2)
-        m = max(m, __shfl_xor(m, offset, 64));
+    float m = msa128_reduce_splits<Splits / 2, true>(v);
     m = m == -INFINITY ? 0.f : m;
-    float sum = __builtin_amdgcn_exp2f((v - m) * CUDART_L2E_F);
-    #pragma unroll
-    for (int offset = Splits == 32 ? 32 : 16; offset; offset /= 2)
-        sum += __shfl_xor(sum, offset, 64);
+    const float local = __builtin_amdgcn_exp2f((v - m) * CUDART_L2E_F);
+    const float sum = msa128_reduce_splits<Splits / 2, false>(local);
     const float global_lse = (sum == 0.f || sum != sum) ? INFINITY : logf(sum) + m;
-    if (index == 0)
+    if (lane % (64 / heads_per_wave) == 0)
         params.lse[batch_idx * params.stride_lse_b + head_idx * params.s_q + s_q_idx] =
             global_lse == INFINITY ? -INFINITY : global_lse;
     const float scale = __builtin_amdgcn_exp2f((v - global_lse) * CUDART_L2E_F);
     float4 result = {0.f, 0.f, 0.f, 0.f};
+    // ds_swizzle selects a constant source lane within each 32-lane half.
+    float weights[count];
+    [&]<int... I>(std::integer_sequence<int, I...>) {
+        ((weights[I] = __int_as_float(
+            __builtin_amdgcn_ds_swizzle(__float_as_int(scale), I << 5))), ...);
+    }(std::make_integer_sequence<int, count>{});
     #pragma unroll
     for (int i = 0; i < count; ++i) {
-        const int source = Splits == 32 ? split_begin + i : (lane / 32) * 32 + i;
-        const float weight = __shfl(scale, source, 64);
+        const float weight = weights[i];
         const float4 x = buffer[i];
-        // Empty splits may carry NaN. Exclude those values even when weight is zero.
+        // Empty splits can carry NaNs. Zero times NaN would poison the sum.
         if (weight > 0.f) {
             result.x += weight * x.x;
             result.y += weight * x.y;
@@ -326,7 +346,7 @@ void msa128_combine_launch(CombineParams &params) {
     if (params.use_split_kv) {
         auto launch = [&](auto split_count) {
             constexpr int splits = decltype(split_count)::value;
-            constexpr int threads = 256;
+            constexpr int threads = 128;
             constexpr int heads = (threads / 64) * (splits == 32 ? 1 : 2);
             flash_fwd_mla_combine_kernel_fixed<ElementT, splits, threads>
                 <<<dim3(params.b, params.s_q, ku::ceil_div(params.h_q, heads)),

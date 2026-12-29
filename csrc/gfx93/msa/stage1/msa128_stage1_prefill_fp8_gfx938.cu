@@ -674,6 +674,9 @@ msa128_stage1_page_max_fp8(
     int warp_lo = 0;
     int warp_hi = 0;
     if constexpr (kVersion == 4 || kVersion == 6 || kVersion >= 7) {
+        // Empty waves still load K. Cap their bound so a partial final
+        // page uses the same chunk count and row filters in every wave.
+        // Fixed plans always describe whole physical pages.
         int lo = std::numeric_limits<int>::max();
         int hi = 0;
 #pragma unroll
@@ -709,6 +712,7 @@ msa128_stage1_page_max_fp8(
         }
     }
 
+    if constexpr (!Fixed) warp_lo = min(warp_lo, warp_hi);
     if constexpr (kProf) prof.mark(kPfBounds);
     const int n_pages = (kv_len + kPageSize - 1) / kPageSize;
     const int pages_per_cta = kVersion >= 8 ? pages_per_group : kPrefillPages;
@@ -1000,8 +1004,10 @@ msa128_stage1_page_max_fp8(
                     issue_k_chunk(k_smem, page_ptr, row_stride, c * kChunkTokens, page_valid,
                                   warp_idx, 0);
                     flash::wait_buffer_data_arrived<true>(0);
-                    compute_chunk_v6<false, kX4>(q_reg, k_lds_base, head_max, lim_reg,
-                                            page_base + c * kChunkTokens, lane);
+                    if (Fixed || kVersion != 8 || page_base + c * kChunkTokens < warp_hi) {
+                        compute_chunk_v6<false, kX4>(q_reg, k_lds_base, head_max, lim_reg,
+                                                    page_base + c * kChunkTokens, lane);
+                    }
                     if constexpr (kProf) {
                         prof.mark(kPfSlowChunk);
                         prof.count(kPfNSlow);

@@ -60,7 +60,7 @@ class LiveTopKTests(unittest.TestCase):
             self.assertEqual(buf.data_ptr(), actual.data_ptr())
 
     def test_shape_and_tie_sweep(self):
-        for k in (1, 16, 17, 127, 128, 1024, 8193, 12287):
+        for k in (1, 16, 17, 127, 128, 512, 513, 768, 1024, 1153, 1280, 8193, 12287):
             for q in (1, 8, 48, 128):
                 for mode in ("random", "ties", "masked", "intmax", "nan"):
                     with self.subTest(k=k, q=q, mode=mode):
@@ -186,7 +186,8 @@ class LiveTopKTests(unittest.TestCase):
                 select(scores, k_end=ends)
 
     def test_graph_updated_bounds_and_scores(self):
-        for k, q in ((128, 129), (256, 131), (8193, 8), (1152, 65), (1281, 257), (2049, 257)):
+        for k, q in ((16, 17), (128, 129), (256, 131), (512, 8), (513, 63), (512, 65),
+                     (8193, 8), (1152, 65), (1153, 65), (1281, 257), (2049, 257)):
             with self.subTest(k=k, q=q):
                 self.check_graph(k, q)
 

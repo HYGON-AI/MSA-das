@@ -356,8 +356,29 @@ static inline void run_msa128_pages(const Flash_fwd_mla_params_dsa& params,
     if (p.num_splits == 0) {
         dim3 grid((p.max_seqlen + 3) / 4, 4);
         if (p.is_e4m3) {
-            flash::msa_prefill_nopage_64_h4bt_n32_fp8_v2<Prefill, false, false, 2, P>
-                <<<grid, 256, (p.seqlen_k >= 65536 ? 16 : 21) * 1024, stream>>>(p);
+            // The two-slot ring needs 16 KiB (four CTAs/CU). Padding to
+            // 21 KiB limits residency to three. Use four for a single full
+            // round, or when it leaves fewer idle slots on a saturated grid.
+            const int cus = std::max(1, p.cu_count);
+            const int blocks = (int64_t(grid.x) * grid.y + cus - 1) / cus;
+            const bool large = p.seqlen_k >= 65536;
+            const bool fill = blocks == 4 ||
+                (!large && p.seqlen_k >= 2LL * p.topk * pages.batch &&
+                 (blocks + 3) / 4 * 4 < (blocks + 2) / 3 * 3);
+            // In a short causal prefill with little prefix, the last
+            // round of the reversed grid has much less work to do.
+            const int prefix = p.seqlen_k - p.max_seqlen;
+            const bool short_pool = p.seqlen_k <= p.topk;
+            const bool compact = short_pool && blocks > 4 && prefix >= 0 && prefix < 128;
+            const int lds = (large || fill || compact) ? 16 * 1024 : kMsaSmemBytes;
+            // Amortize a shared base over four 32-token loads. For short
+            // pools this variant also visits the longest queries first.
+            const bool share = blocks <= 3 || fill || compact || (short_pool && blocks >= 6) ||
+                               (!large && blocks % 3 == 0) || p.seqlen_k >= 131072LL * pages.batch;
+            BOOL_SWITCH(share, SharePageBase, [&] {
+                flash::msa_prefill_nopage_64_h4bt_n32_fp8_v2<Prefill, false, false, 2, P, SharePageBase>
+                    <<<grid, 256, lds, stream>>>(p);
+            });
         } else {
             flash::msa_prefill_nopage_64_h4bt_n32_ss<
                 Prefill, true, false, false, false, false, true, false, false, 0, false, P>
