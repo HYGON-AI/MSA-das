@@ -101,6 +101,9 @@ def test_packed():
         ([65], [1000], 4, 1, "mqa q=65 (one past a 64-token tile) kv=1000"),
         ([300], [64], 4, 1, "mqa kv<q (offset 0), kv=64 half page"),
         ([40], [129], 4, 1, "mqa kv=129 (1-row tail page)"),
+        # Empty waves in the last Q tile share a partial K page.
+        ([17, 65], [129, 193], 4, 1, "ragged one-row and 65-row tails"),
+        ([65], [192], 4, 1, "one active query, one 64-token chunk"),
         ([8], [8], 4, 1, "mqa kv=8"),
         ([3, 5, 7], [200, 17, 640], 4, 1, "mqa 3 batches ragged"),
         ([128], [2048], 1, 1, "Hq=1 Hkv=1"),
@@ -184,6 +187,7 @@ def test_paged():
         (2, 50, 300, 4, 1, True),      # kv tail 44 rows of NaN
         (3, 33, 1000, 4, 1, True),     # tail 24 rows
         (1, 20, 129, 4, 1, True),      # tail 127 rows
+        *((2, 65, 128 + tail, 4, 1, True) for tail in (1, 31, 32, 33, 63, 64, 65)),
         (2, 40, 700, 64, 4, True),
         # MiniMax 3.1 e2e chunk: bs4, q=1024, kv=128Ki+16Ki, paged 4:1.
         (4, 1024, 128 * 1024 + 16 * 1024, 4, 1, False),

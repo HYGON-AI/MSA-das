@@ -703,17 +703,9 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
         const int g = N_GROUPS - 1 - pos / 4;
         const int half = (pos / 2) % 2;
         const int slot = pos % 2;
-        const int idx = flash::msa128_nonneg_index(
-            index_warp[n_loop * kBlockN + g * 32 + slot * 16 + tid / 4]);
-        const int lane_dword = ((4 - (tid / 8) % 4 + tid % 4) % 4) * 4;
-        const int voff = lane_dword + k_head_stride * ELEMENT_BYTES / 4;
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int off = (warp_id * SLOT_ELEMS + slot * PANEL_ELEMS + h * 32 * 16)
-                          * ELEMENT_BYTES / 4;
-            flash::msa128_load_kv<Indexed>(k_lds, k_ptr_base, off, half * 32 + h * 16,
-                                            voff, idx, seqlen_k_stride);
-        }
+        const int row = flash::msa128_panel_row(index_warp, n_loop * kBlockN + g * 32 + slot * 16);
+        flash::msa128_load_panel<true, Indexed>(k_lds, k_ptr_base, warp_id * 2 + slot, half,
+            seqlen_k_stride, index_warp, row, k_head_stride);
     };
     issue(0);
     issue(1);
@@ -722,7 +714,8 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
         const int g = N_GROUPS - 1 - pos / 4;
         const int half = (pos / 2) % 2;
         const int slot = pos % 2;
-        flash::wait_buffer_data_arrived<false>(pos == panels - 1 ? 0 : 2);
+        flash::wait_buffer_data_arrived<false>(
+            pos == panels - 1 ? 0 : flash::msa128_panel_requests<Index>);
         const int addr = k_lds_base + warp_id * SLOT_BYTES + slot * PANEL_BYTES;
         DS_READ_MATRIX_32X32_B16(addr, k_reg[0].f16, k_reg[1].f16, true);
         flash::wait_lds_data_arrived<false>(0);
@@ -738,6 +731,9 @@ __forceinline__ __device__ void qk_gemm_msa128_h4bt_n32_ss_topk2048_fast(
     }
 
     {
+        if constexpr (!std::is_pointer_v<Index>) {
+            if (index_warp.count >= kBlockN) return;
+        }
         const int col_idx_offset = n_loop * kBlockN + (tid >> 4) * 4;
         #pragma unroll
         for (int ni = 0; ni < (kBlockN / 32); ++ni) {
@@ -1345,7 +1341,7 @@ __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888_0(
     constexpr int STAGE_ELEMS = 16 * 64;
     constexpr int STAGE_BYTES = STAGE_ELEMS * ELEMENT_BYTES;
     constexpr int WARP_K_BYTES = 2 * STAGE_BYTES;
-    constexpr int K_LOAD_REQUESTS = 2;
+    constexpr int K_LOAD_REQUESTS = flash::msa128_panel_requests<Index>;
 
     __builtin_amdgcn_sched_barrier(0);
     for (int ii = 0; ii < (WARP_M / 16) * (kBlockN / 32); ++ii) {
@@ -1357,51 +1353,31 @@ __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888_0(
     __builtin_amdgcn_sched_barrier(0);
 
     int tid = threadIdx.x % 64;
-    int index_topk[4];
-    index_topk[0] = index_ptr[(n_loop * 64) + 0 * 16 + (tid / 4)];
-    index_topk[1] = index_ptr[(n_loop * 64) + 1 * 16 + (tid / 4)];
-    index_topk[2] = index_ptr[(n_loop * 64) + 2 * 16 + (tid / 4)];
-    index_topk[3] = index_ptr[(n_loop * 64) + 3 * 16 + (tid / 4)];
-
-    index_topk[0] = flash::msa128_nonneg_index(index_topk[0]);
-    index_topk[1] = flash::msa128_nonneg_index(index_topk[1]);
-    index_topk[2] = flash::msa128_nonneg_index(index_topk[2]);
-    index_topk[3] = flash::msa128_nonneg_index(index_topk[3]);
+    // Gather all IDs before the opaque VGPR clamp so the token path
+    // can overlap the four independent LDS reads.
+    int rows[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if constexpr (std::is_pointer_v<Index>) rows[i] = index_ptr[n_loop * 64 + i * 16 + tid / 4];
+        else rows[i] = i * 16;
+    }
+    if constexpr (std::is_pointer_v<Index>) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) rows[i] = flash::msa128_nonneg_index(rows[i]);
+    }
 
     union_vec4_f16x2<Element> k_reg[2];
     int k_lds_base = reinterpret_cast<size_t>(k_lds);
 
     for (int i = 3; i >= 0; i--) {
-        const int g_offset_v = ((4 - (tid / 8) % 4) * 4 + tid % 4 * 4) % 16;
-        int k_stage_id = 0;
-
-        // flash::wait_all_warp_arrived();
-        #pragma unroll
-        for (int col_part = 0; col_part < 2; ++col_part) {
-            int lds_offset = __builtin_amdgcn_readfirstlane(
-                (warp_id * 2 * STAGE_ELEMS + k_stage_id * STAGE_ELEMS + col_part * 32 * 16) * ELEMENT_BYTES / 4);
-            int g_offset_s = 32 + col_part * 16;
-            flash::msa128_load_kv<DecodeCLoad>(k_lds, k_ptr, lds_offset, g_offset_s,
-                                               g_offset_v, index_topk[i], seqlen_k_stride);
-        }
-
-        if constexpr (STAGES == 2) {
-            k_stage_id ^= 1;
-        }
-
-        // flash::wait_all_warp_arrived();
-        #pragma unroll
-        for (int col_part = 0; col_part < 2; ++col_part) {
-            int lds_offset = __builtin_amdgcn_readfirstlane(
-                (warp_id * 2 * STAGE_ELEMS + k_stage_id * STAGE_ELEMS + col_part * 32 * 16) * ELEMENT_BYTES / 4);
-            int g_offset_s = 0 + col_part * 16;
-            flash::msa128_load_kv<DecodeCLoad>(k_lds, k_ptr, lds_offset, g_offset_s,
-                                               g_offset_v, index_topk[i], seqlen_k_stride);
-        }
-
+        // Decode consumes the high half first. Preserve the MMAC order.
+        flash::msa128_load_panel<true, DecodeCLoad>(k_lds, k_ptr, warp_id * 2, 1,
+            seqlen_k_stride, index_ptr, rows[i]);
+        flash::msa128_load_panel<true, DecodeCLoad>(k_lds, k_ptr, warp_id * 2 + 1, 0,
+            seqlen_k_stride, index_ptr, rows[i]);
         flash::wait_buffer_data_arrived<false>(K_LOAD_REQUESTS);
 
-        k_stage_id ^= 1;
+        int k_stage_id = 0;
         {
             int k_lds_load_offset = k_lds_base + warp_id * WARP_K_BYTES + k_stage_id * STAGE_BYTES;
             DS_READ_MATRIX_32X32_B16(k_lds_load_offset, k_reg[0].f16, k_reg[1].f16, true);
@@ -1459,6 +1435,9 @@ __forceinline__ __device__ void qk_gemm_msa128_decode_h4_nopage_64_new_888_0(
     }
 
     {
+        if constexpr (!std::is_pointer_v<Index>) {
+            if (index_ptr.count >= kBlockN) return;
+        }
         const int col_idx_offset = n_loop * 64 + (tid >> 4) * 4;
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {

@@ -836,9 +836,9 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_mla_decode_kernel_gfx938_msa
                 const auto tile = msa128_page_tile<kBlockN>(page, n_block_loop);
                 if (tile.count <= 0) continue;
                 const int64_t base = tile.base;
-                k_ptr_buffer = tcp_cache_swizzle_func<64, Element>(
+                k_ptr_buffer = prepare_for_matrix_load<kHeadDim>(
                     reinterpret_cast<Element*>(params.k_ptr) + row_offset_k + base * seqlen_k_stride);
-                v_ptr_buffer = tcp_cache_swizzle_func<64, Element>(
+                v_ptr_buffer = prepare_for_matrix_load<kHeadDim>(
                     reinterpret_cast<Element*>(params.v_ptr) + row_offset_v + base * seqlen_v_stride);
                 index_warp = {tile.count};
                 n_loop_local = 0;
@@ -1315,7 +1315,7 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
         const int kv_head = blockIdx.y;
         int warp_id_vec = threadIdx.x / 64;
         const int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
-        const int m_block = blockIdx.x;
+        const int m_block = msa128_prefill_tile(params);
         constexpr bool Is_FlashMLA = !Is_prefix;
 
         const int tokens_per_cta = kBlockM / params.ngroups;
@@ -1428,9 +1428,9 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
                 const auto tile = msa128_page_tile<kBlockN>(page, n_block_loop);
                 if (tile.count <= 0) continue;
                 const int64_t base = tile.base;
-                k_ptr_buffer_base = tcp_cache_swizzle_func<64, Element>(
+                k_ptr_buffer_base = prepare_for_matrix_load<kHeadDim>(
                     reinterpret_cast<Element*>(params.k_ptr) + row_offset_k + base * seqlen_k_stride);
-                v_ptr_buffer = tcp_cache_swizzle_func<64, Element>(
+                v_ptr_buffer = prepare_for_matrix_load<kHeadDim>(
                     reinterpret_cast<Element*>(params.v_ptr) + row_offset_v + base * seqlen_v_stride);
                 index_warp = {tile.count};
                 n_loop_local = 0;
@@ -1466,14 +1466,9 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_ss(cons
             // The last QK panel has been consumed. Stage V during softmax.
             #pragma unroll
             for (int slot = 0; slot < 2; ++slot) {
-                const int idx = flash::msa128_nonneg_index(
-                    index_warp[n_loop_local * kBlockN + slot * 16 + tid / 4]);
-                #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const int off = warp_id * 1024 + slot * 512 + h * 256;
-                    msa128_load_kv<Indexed>(v_lds, v_ptr_buffer, off, h * 16,
-                                             tid % 4 * 4, idx, seqlen_v_stride);
-                }
+                const int row = msa128_panel_row(index_warp, n_loop_local * kBlockN + slot * 16);
+                msa128_load_panel<false, Indexed>(v_lds, v_ptr_buffer, warp_id * 2 + slot, 0,
+                    seqlen_v_stride, index_warp, row);
             }
 
             if constexpr (NeedIndexGuard) {

@@ -24,7 +24,7 @@ namespace {
 //   - once every warp has pulled chunk c into registers (lgkmcnt(0) + barrier), the stage
 //     is free, so chunk c+1's MLS is issued before chunk c's MMAC / fold and its HBM latency
 //     hides behind them. At the end of a page "c+1" is chunk 0 of the next page.
-//   - 2 barriers per chunk (v5 had 3, one of them redundant, plus one per page).
+//   - 2 barriers per chunk. Fully visible pages use four unrolled chunks.
 // =============================================================================
 
 #if defined(__gfx938__)
@@ -106,23 +106,33 @@ msa128_stage1_page_max_v10(
     }
     const int warp_lo = __builtin_amdgcn_readfirstlane(lo);
     const int warp_hi = __builtin_amdgcn_readfirstlane(hi);
-    // Stop at the last chunk visible to any row in this CTA.
+    // All waves must take the same path through the chunk barriers.
+    // An empty wave (lo=INT_MAX, hi=0) forces the masked path so it
+    // participates in the barriers without reading K or doing MMACs.
+    int cta_lo = warp_lo;
     int cta_hi = warp_hi;
     {
-        __shared__ int warp_hi_smem[kWarps];
-        if (lane == 0) warp_hi_smem[warp_idx] = warp_hi;
+        __shared__ int2 bounds[kWarps];
+        if (lane == 0) bounds[warp_idx] = {min(warp_lo, warp_hi), warp_hi};
         __syncthreads();
-#pragma unroll
-        for (int w = 0; w < kWarps; ++w) cta_hi = max(cta_hi, warp_hi_smem[w]);
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            cta_lo = min(cta_lo, bounds[w].x);
+            cta_hi = max(cta_hi, bounds[w].y);
+        }
+        cta_lo = __builtin_amdgcn_readfirstlane(cta_lo);
+        cta_hi = __builtin_amdgcn_readfirstlane(cta_hi);
         if (page_begin * kPageSize >= cta_hi) return;
         page_end = min(page_end, (cta_hi + kPageSize - 1) / kPageSize);
     }
 
     const bool is_paged = Fixed || page_ids != nullptr;
+    int phys = is_paged ? page_ids[page_off + page_begin] : 0;
     const int q_stride = kHeadDim * num_heads;
     const int k_lds_base = static_cast<int>(reinterpret_cast<size_t>(k_smem));
 
-    // ---- A: HBM -> registers, kept for every page.
+    // Keep Q in registers for every page. The first chunk's vmcnt(0)
+    // drains both the Q loads and the initial K matrix load.
     half4_t A_reg[kTilesM][8];
     {
         const int dim_chunk = (lane / kMmaM) * 4;
@@ -144,7 +154,6 @@ msa128_stage1_page_max_v10(
                 }
             }
         }
-        asm volatile("s_waitcnt vmcnt(0)");
     }
 
     // One MLS per warp: panel warp_idx (head-dim columns [32w, 32w+32)) of chunk c of
@@ -178,7 +187,6 @@ msa128_stage1_page_max_v10(
     };
 
     const float ninf = -std::numeric_limits<float>::infinity();
-    int phys = is_paged ? page_ids[page_off + page_begin] : 0;
     issue_chunk(page_begin, phys, 0);
 
     for (int page_local = page_begin; page_local < page_end; ++page_local) {
@@ -192,16 +200,15 @@ msa128_stage1_page_max_v10(
 #pragma unroll
         for (int m = 0; m < kTilesM; ++m) head_max[m] = ninf;
 
-#pragma unroll 1
-        for (int c = 0; c < n_chunks; ++c) {
+        auto process_chunk = [&](int c, bool full_page) {
             const int col0 = page_base + c * tChunk;
-            const bool active = col0 < warp_hi;  // wave-uniform
+            const bool active = full_page || col0 < warp_hi;  // wave-uniform
 
             // Chunk c landed in all four panels.
             flash::wait_buffer_data_arrived<true>(0);
             union_vec4_f16x2<bhalf_t> k_reg[8];
             if (active) {
-#pragma unroll
+                #pragma unroll
                 for (int p = 0; p < kV5NumPanels; ++p) {
                     DS_READ_MATRIX_32X32_B16(k_lds_base + p * kV5PanelBytes,
                                              k_reg[p * 2].f16, k_reg[p * 2 + 1].f16, true);
@@ -210,26 +217,26 @@ msa128_stage1_page_max_v10(
             }
             // Every warp holds chunk c in registers: the stage is free for chunk c+1.
             flash::wait_all_warp_arrived();
-            if (c + 1 < n_chunks) {
+            if (c + 1 < (full_page ? kChunks : n_chunks)) {
                 issue_chunk(page_local, phys, c + 1);
             } else if (has_next_page) {
                 issue_chunk(page_local + 1, next_phys, 0);
             }
-            if (!active) continue;
+            if (!active) return;
 
             floatx4 C_reg[kTilesN][kTilesM];
-#pragma unroll
+            #pragma unroll
             for (int n = 0; n < kTilesN; ++n) {
-#pragma unroll
+                #pragma unroll
                 for (int m = 0; m < kTilesM; ++m) C_reg[n][m] = {0.0f, 0.0f, 0.0f, 0.0f};
             }
-#pragma unroll
+            #pragma unroll
             for (int p = 0; p < kV5NumPanels; ++p) {
-#pragma unroll
+                #pragma unroll
                 for (int k = 0; k < 2; ++k) {
-#pragma unroll
+                    #pragma unroll
                     for (int n = 0; n < kTilesN; ++n) {
-#pragma unroll
+                        #pragma unroll
                         for (int m = 0; m < kTilesM; ++m) {
                             builtin_amdgcn_mmac_bf16(
                                 A_reg[m][p * 2 + k],
@@ -241,8 +248,8 @@ msa128_stage1_page_max_v10(
             }
 
             // C_reg[n][m][j] holds column col0 + (lane >> 4) + n * 16 + j * 4.
-            if (col0 + tChunk <= warp_lo) {
-#pragma unroll
+            if (full_page || col0 + tChunk <= warp_lo) {
+                #pragma unroll
                 for (int m = 0; m < kTilesM; ++m) {
                     float h = max3f(head_max[m], C_reg[0][m][0], C_reg[0][m][1]);
                     h = max3f(h, C_reg[0][m][2], C_reg[0][m][3]);
@@ -251,12 +258,12 @@ msa128_stage1_page_max_v10(
                 }
             } else {
                 const uint32_t col_lane = static_cast<uint32_t>(col0 + (lane >> 4));
-#pragma unroll
+                #pragma unroll
                 for (int m = 0; m < kTilesM; ++m) {
                     float v[2][4];
-#pragma unroll
+                    #pragma unroll
                     for (int n = 0; n < kTilesN; ++n) {
-#pragma unroll
+                        #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             v[n][j] = col_lane + n * kMmaN + j * 4 < lim_reg[m] ? C_reg[n][m][j] : ninf;
                         }
@@ -267,6 +274,14 @@ msa128_stage1_page_max_v10(
                     head_max[m] = max3f(h, v[1][2], v[1][3]);
                 }
             }
+        };
+
+        if (__builtin_expect(page_base + kPageSize <= cta_lo, 1)) {
+            #pragma unroll
+            for (int c = 0; c < kChunks; ++c) process_chunk(c, true);
+        } else {
+            #pragma unroll 1
+            for (int c = 0; c < n_chunks; ++c) process_chunk(c, false);
         }
 
         // Batch the four independent xor-16 swizzles, then cross wave halves.

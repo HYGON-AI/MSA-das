@@ -177,6 +177,9 @@ def test_onlyscore_sweep():
         # Official hybrid scorer: 4 q-head × 1 proxy kv-head (MQA).
         ([1], [128], 4, 1, 128, "mqa_4x1_1tok"),
         ([1], [512], 4, 1, 128, "mqa_4x1_decode"),
+        # Empty waves in the final CTA must follow the same barriers
+        # as active waves, including the last partially visible page.
+        ([17, 65], [2051, 4129], 4, 1, 128, "mqa_4x1_partial_cta"),
         ([128], [2048], 4, 1, 128, "mqa_4x1_prefill"),
         ([1024], [4096], 4, 1, 128, "mqa_4x1_prefill_1024"),
         ([1, 256], [1024, 2048], 4, 1, 128, "mqa_4x1_mixed"),

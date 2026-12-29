@@ -197,7 +197,8 @@ __global__ void __launch_bounds__(512, 1) msa_prefill_nopage_64_h4bt_n32_fp8(con
 // FP8 64:4 prefill v2. Same math and CTA mapping as v1 (1 kv_head x 4 tokens,
 // one warp per token); the K/V load schedule is the ring pipeline in
 // mla_msa_fp8_h4bt_n32_v2.h. Dynamic LDS = 4 warps * N_SLOTS * 2KB.
-template<typename Kernel_traits, bool Is_causal, bool NeedIndexGuard, int N_SLOTS, typename Params>
+template<typename Kernel_traits, bool Is_causal, bool NeedIndexGuard, int N_SLOTS,
+         typename Params, bool SharePageBase = false>
 __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(const Params params) {
 #if defined(__gfx938__)
     using Element           = typename Kernel_traits::Element;
@@ -208,13 +209,15 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
     constexpr int kHeadDimV = Kernel_traits::kHeadDimV;
     constexpr int WARP_M    = Kernel_traits::kWaveM;
     static_assert(kBlockN == 128, "MSA128 FP8 prefill v2: kBlockN must be 128");
+    static_assert(!SharePageBase || msa128_page_input<Params>);
     (void)Is_causal;  // Sparse causal is encoded as index=-1.
     {
         const int bidb = blockIdx.z;
         const int kv_head = blockIdx.y;
         const int warp_id = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
         const int tokens_per_cta = kBlockM / params.ngroups;
-        const int token_raw = blockIdx.x * tokens_per_cta + warp_id;
+        const int m_block = SharePageBase ? msa128_prefill_tile(params) : int(blockIdx.x);
+        const int token_raw = m_block * tokens_per_cta + warp_id;
         const int s_q_total = params.seqlen_q / (params.ngroups * params.h_k);
         if (s_q_total <= 0) return;
         const bool warp_active = (token_raw < s_q_total);
@@ -289,7 +292,7 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
             BOOL_SWITCH(block_full, FullBlock, [&] {
                 vec4_Accum<ElementAccum> s_reg[kBlockN / 32][2];
                 qk_gemm_msa128_h4bt_n32_fp8_v2<
-                    N_SLOTS, kBlockN, ElementAccum, FullBlock>(
+                    N_SLOTS, kBlockN, ElementAccum, FullBlock, SharePageBase>(
                     st, q_reg, s_reg, n_block);
 
                 prefill_mla_softmax_rescale_o<
@@ -302,7 +305,7 @@ __global__ void __launch_bounds__(256, 1) msa_prefill_nopage_64_h4bt_n32_fp8_v2(
                     p8_reg, s_reg, p_scale);
 
                 pv_gemm_msa128_h4bt_n32_fp8_v2<
-                    N_SLOTS, kBlockN, ElementAccum, FullBlock>(
+                    N_SLOTS, kBlockN, ElementAccum, FullBlock, SharePageBase>(
                     st, p8_reg, acc_o, n_block);
             });
         }
@@ -615,7 +618,11 @@ __global__ void __launch_bounds__(256, 1) msa_decode_nopage_64_h4_splitkv_fp8(co
         }
 
         union_vec16_fp8 q_reg[2];
-        msa128_fp8_prefetch_q<ElementAccum>(q_addr, kv_lds, q_reg, warp_id, seqlen_q_stride);
+        // Resolve a direct page map before staging Q. The token-index
+        // path keeps Q first to overlap its LDS access with the scan.
+        if constexpr (!msa128_page_input<Params>) {
+            msa128_fp8_prefetch_q<ElementAccum>(q_addr, kv_lds, q_reg, warp_id, seqlen_q_stride);
+        }
 
         // Group metadata for this partition only, built once into registers.
         // group_count <= 64 holds because n_block_max is clamped to
@@ -625,6 +632,10 @@ __global__ void __launch_bounds__(256, 1) msa_decode_nopage_64_h4_splitkv_fp8(co
         Msa128Fp8GroupMeta meta;
         const int group_end = msa128_decode_groups<NeedIndexGuard, N_GROUPS>(
             params, index_ptr, bidb, query_idx, group_base, n_block_max * N_GROUPS, meta);
+
+        if constexpr (msa128_page_input<Params>) {
+            msa128_fp8_prefetch_q<ElementAccum>(q_addr, kv_lds, q_reg, warp_id, seqlen_q_stride);
+        }
 
         for (int n_block_loop = n_block_min; n_block_loop < group_end / N_GROUPS; ++n_block_loop) {
             BOOL_SWITCH(meta.tile_full<N_GROUPS>(n_block_loop), FullBlock, [&] {
